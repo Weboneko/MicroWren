@@ -1,0 +1,14 @@
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++11
+IndentWidth: 2
+ColumnLimit: 100
+PointerAlignment: Right
+AlignConsecutiveMacros: None
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+BreakBeforeBraces: Attach
+ReflowComments: true
+SortIncludes: false
+SpaceAfterCStyleCast: false
