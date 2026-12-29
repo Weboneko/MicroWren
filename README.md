@@ -30,4 +30,19 @@ ctest --test-dir build --output-on-failure
 python3 tools/amalgamate.py
 ```
 
-See [AGENTS.md](AGENTS.md) for the full architecture specification, coding standards, and verification build matrix.
+## Documentation
+
+Browse the full documentation in [`docs/`](docs/README.md):
+
+- **[Getting Started](docs/getting-started.md)** — Build, run scripts, compile `.mwb` bytecode, and write your first `#!strict` program
+- **[Language Tour](docs/language-tour.md)** — Complete Wren 0.4 core syntax, OOP, closures, modules, fibers, and numeric modes
+- **[Gradual Types, `#!strict` & Value Structs](docs/gradual-types.md)** — Static annotations, unboxed `struct`s, `List<T>`, `as` casts, and zero-alloc MCU patterns
+- **[Standard Library Reference](docs/stdlib.md)** — All core classes, `ByteBuffer`, `random`, and `meta`
+- **[C99 Embedding API & MCU Integration](docs/embedding-c-api.md)** — Static arenas, Slot API & GC safety, foreign bindings, DMA/C-struct views, and Flash XIP loading
+- **[Toolchain, AOT Compiler & Build Configuration](docs/toolchain-and-config.md)** — `mwren-cli`, `mwren-cc`, `--solidify`, `--emit-c-structs`, and `mwren_config.h` presets
+
+See [AGENTS.md](AGENTS.md) for the internal architecture specification, coding standards, and verification build matrix.
+
+## License
+
+MicroWren is licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE). You may statically link or embed MicroWren in open-source or proprietary OSes and firmware; modifications to MicroWren's own source files must remain under MPL-2.0.
