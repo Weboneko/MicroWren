@@ -149,7 +149,10 @@ static inline bool mw_int31_mul_checked(MwValue a, MwValue b, MwValue *out) {
   if (MW_UNLIKELY((x == 0 && y < 0) || (y == 0 && x < 0))) {
     return false;
   }
-#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_8M_BASE__)
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_8M_BASE__) || \
+    (defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 32)) || \
+    defined(__XTENSA__)
+  /* 32-bit fast guard avoids 64-bit __muldi3 / mulh pair on M0+, RV32, and Xtensa */
   if (MW_LIKELY((((uint32_t)(x + 16384) | (uint32_t)(y + 16384)) < 32768u))) {
     *out = mw_int31_val(x * y);
     return true;

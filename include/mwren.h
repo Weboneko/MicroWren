@@ -46,6 +46,21 @@ typedef const char *(*MwLoadModuleFn)(MwVM *vm, const char *importer, const char
                                       size_t *out_len);
 typedef void (*MwLoadModuleCompleteFn)(MwVM *vm, const char *name, const char *source);
 
+/* Foreign C method and foreign class lifecycle callbacks (Wren 0.4 compatible). */
+typedef void (*MwForeignMethodFn)(MwVM *vm);
+typedef void (*MwForeignFinalizerFn)(void *data, size_t size, void *user_data);
+
+typedef struct {
+  MwForeignMethodFn    allocate;
+  MwForeignFinalizerFn finalize;
+} MwForeignClassMethods;
+
+typedef MwForeignMethodFn (*MwBindForeignMethodFn)(
+    MwVM *vm, const char *module, const char *class_name, bool is_static,
+    const char *signature);
+typedef MwForeignClassMethods (*MwBindForeignClassFn)(
+    MwVM *vm, const char *module, const char *class_name);
+
 typedef enum {
   MW_ERROR_COMPILE,
   MW_ERROR_RUNTIME,
@@ -139,6 +154,8 @@ typedef struct {
   MwTickFn               tick_fn;
   MwLoadModuleFn         load_module_fn;
   MwLoadModuleCompleteFn load_module_complete_fn;
+  MwBindForeignMethodFn  bind_foreign_method_fn;
+  MwBindForeignClassFn   bind_foreign_class_fn;
 
   /* Initial / fixed heap arena size in bytes (for dynamic mw_vm_new mode). */
   size_t         initial_heap_size;
@@ -193,12 +210,36 @@ bool           mw_set_slot_string(MwVM *vm, int slot, const char *text);
 bool           mw_set_slot_bytes(MwVM *vm, int slot, const uint8_t *bytes, size_t len);
 bool           mw_set_slot_new_list(MwVM *vm, int slot);
 bool           mw_set_slot_new_map(MwVM *vm, int slot);
+void          *mw_set_slot_new_foreign(MwVM *vm, int slot, int class_slot, size_t size);
+void          *mw_get_slot_foreign(const MwVM *vm, int slot, size_t *out_size);
 
-/* --- Zero-Copy ByteBuffer & DMA View API --- */
+/* --- List & Map Slot Accessors --- */
+int            mw_get_list_count(const MwVM *vm, int slot);
+bool           mw_get_list_element(MwVM *vm, int list_slot, int index, int element_slot);
+bool           mw_set_list_element(MwVM *vm, int list_slot, int index, int element_slot);
+bool           mw_insert_in_list(MwVM *vm, int list_slot, int index, int element_slot);
+int            mw_get_map_count(const MwVM *vm, int slot);
+bool           mw_get_map_contains_key(const MwVM *vm, int map_slot, int key_slot);
+bool           mw_get_map_value(MwVM *vm, int map_slot, int key_slot, int value_slot);
+bool           mw_set_map_value(MwVM *vm, int map_slot, int key_slot, int value_slot);
+bool           mw_remove_map_value(MwVM *vm, int map_slot, int key_slot, int removed_slot);
+
+/* --- Module Inspection, Host-to-Wren Calls & Fiber Abort --- */
+bool           mw_has_module(const MwVM *vm, const char *module);
+bool           mw_has_variable(const MwVM *vm, const char *module, const char *name);
+bool           mw_get_variable(MwVM *vm, const char *module, const char *name, int slot);
+MwHandle      *mw_make_call_handle(MwVM *vm, const char *signature);
+MwResult       mw_call(MwVM *vm, MwHandle *method);
+void           mw_abort_fiber(MwVM *vm, int slot);
+
+/* --- Zero-Copy ByteBuffer, C-Struct ABI & DMA View API --- */
+bool           mw_verify_c_struct_desc(const MwCStructDesc *desc);
 #if MW_OPT_BYTEBUFFER
 uint8_t       *mw_set_slot_new_bytebuffer(MwVM *vm, int slot, size_t size);
 bool           mw_set_slot_bytebuffer_view(MwVM *vm, int slot, void *data, size_t size,
                                            uint32_t flags);
+bool           mw_set_slot_c_struct_view(MwVM *vm, int slot, void *data, size_t count,
+                                         const MwCStructDesc *desc, uint32_t flags);
 uint8_t       *mw_get_slot_bytebuffer(const MwVM *vm, int slot, size_t *out_size);
 const uint8_t *mw_get_slot_bytebuffer_const(const MwVM *vm, int slot, size_t *out_size);
 bool           mw_update_bytebuffer_view(MwVM *vm, MwHandle *handle, void *new_ptr,

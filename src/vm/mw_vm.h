@@ -49,4 +49,7 @@ void mw_vm_set_runtime_tables(MwVM *vm, const MwPrimitiveFn *prims, uint32_t pri
 /* Helper to abort current execution with a runtime error MwValue (returns MW_RESULT_RUNTIME_ERROR) */
 MwResult mw_vm_runtime_error(MwVM *vm, MwValue err_val);
 
+/* Invoke a method symbol on receiver in active api_slot_base + 0 with args in 1..arity */
+MwResult mw_vm_call_symbol(MwVM *vm, uint16_t sym_id, uint8_t arity);
+
 #endif /* MW_VM_H */

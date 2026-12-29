@@ -150,6 +150,10 @@
 #elif (defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__) || \
        defined(__ARM_ARCH_8M_MAIN__)) && defined(__OPTIMIZE_SIZE__)
 #define MW_DISPATCH_MODE MW_DISPATCH_SWITCH
+#elif defined(__riscv) && defined(__OPTIMIZE_SIZE__)
+#define MW_DISPATCH_MODE MW_DISPATCH_SWITCH
+#elif defined(__XTENSA__) && defined(__OPTIMIZE_SIZE__)
+#define MW_DISPATCH_MODE MW_DISPATCH_SWITCH
 #elif defined(__GNUC__) || defined(__clang__)
 #define MW_DISPATCH_MODE MW_DISPATCH_GOTO
 #else
@@ -187,9 +191,22 @@
 #define MW_MAX_TEMP_ROOTS 32
 #endif
 
-/* Optional linker placement hooks for hot VM loop (ITCM/IRAM) and Flash ROM data. */
+/* Optional linker placement hooks for hot VM loop (ITCM/IRAM), dispatch tables
+ * (DRAM on Xtensa SPI-Flash XIP), and Flash ROM data. */
 #ifndef MW_HOT_FUNC
+#if defined(__XTENSA__) && defined(IRAM_ATTR)
+#define MW_HOT_FUNC IRAM_ATTR
+#else
 #define MW_HOT_FUNC
+#endif
+#endif
+
+#ifndef MW_DISPATCH_TABLE_ATTR
+#if defined(__XTENSA__) && defined(DRAM_ATTR)
+#define MW_DISPATCH_TABLE_ATTR DRAM_ATTR
+#else
+#define MW_DISPATCH_TABLE_ATTR
+#endif
 #endif
 
 #ifndef MW_ROM_SECTION

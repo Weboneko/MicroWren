@@ -151,11 +151,64 @@ static void test_mwb_verifier_rejects_malicious_images(void) {
   mw_vm_free(vm);
 }
 
+static void test_mwb_flags_and_multi_segment(void) {
+  static uint8_t arena_a[131072];
+  static uint8_t arena_b[131072];
+  static uint8_t mwb1[16384];
+  static uint8_t mwb2[16384];
+  size_t len1 = 0u, len2 = 0u;
+
+  MwConfig cfg;
+  mw_config_init(&cfg);
+  MwVM *va = mw_vm_init_static(arena_a, sizeof(arena_a), &cfg);
+  MW_CHECK(va != NULL);
+
+  const char *src1 =
+      "class Alpha {\n"
+      "  static ping(x) { return x + 10 }\n"
+      "}\n"
+      "var R1 = Alpha.ping(5)\n";
+  const char *src2 =
+      "class Beta {\n"
+      "  static pong(x) { return x * 3 }\n"
+      "}\n"
+      "var R2 = Beta.pong(7)\n";
+
+  MwValue fn1 = MW_VAL_NULL, fn2 = MW_VAL_NULL;
+  MW_CHECK_EQ_U32(mw_compile_source(va, "m1", src1, strlen(src1), &fn1), MW_RESULT_OK);
+  MW_CHECK_EQ_U32(mw_mwb_emit(va, fn1, mwb1, sizeof(mwb1), &len1), MW_RESULT_OK);
+  MW_CHECK_EQ_U32(mw_compile_source(va, "m2", src2, strlen(src2), &fn2), MW_RESULT_OK);
+  MW_CHECK_EQ_U32(mw_mwb_emit(va, fn2, mwb2, sizeof(mwb2), &len2), MW_RESULT_OK);
+  mw_vm_free(va);
+
+  /* Mount into a fresh VM: mwb1 with NO_EXEC, then mwb2 normally, then mwb1 with SKIP_CRC */
+  MwVM *vb = mw_vm_init_static(arena_b, sizeof(arena_b), &cfg);
+  MW_CHECK(vb != NULL);
+
+  /* MW_LOAD_NO_EXEC mounts cleanly without running top-level code */
+  MW_CHECK_EQ_U32(mw_load_bytecode(vb, mwb1, len1, MW_LOAD_NO_EXEC), MW_RESULT_OK);
+
+  /* mwb2 runs normally in a distinct ROM segment (with symbol remapping!) */
+  MW_CHECK_EQ_U32(mw_load_bytecode(vb, mwb2, len2, 0u), MW_RESULT_OK);
+
+  /* Corrupt CRC32 in a copy of mwb1: default load fails, MW_LOAD_SKIP_CRC succeeds! */
+  uint8_t bad_crc[16384];
+  memcpy(bad_crc, mwb1, len1);
+  bad_crc[12] ^= 0xFFu;
+#if MW_OPT_MWB_VERIFY
+  MW_CHECK_EQ_U32(mw_load_bytecode(vb, bad_crc, len1, 0u), MW_RESULT_INVALID_BYTECODE);
+#endif
+  MW_CHECK_EQ_U32(mw_load_bytecode(vb, bad_crc, len1, MW_LOAD_SKIP_CRC), MW_RESULT_OK);
+
+  mw_vm_free(vb);
+}
+
 int main(void) {
   printf("Running test_mwb_verifier (BITS=%d, FLOAT64=%d, STRESS_GC=%d)...\n",
          MW_VALUE_BITS, MW_OPT_FLOAT64, MW_STRESS_GC);
   MW_RUN_TEST(test_mwb_xip_prot_read_execution);
   MW_RUN_TEST(test_mwb_verifier_rejects_malicious_images);
+  MW_RUN_TEST(test_mwb_flags_and_multi_segment);
   printf("test_mwb_verifier: %d checks, %d failures\n", mw_test_checks_, mw_test_failures_);
   return mw_test_failures_ == 0 ? 0 : 1;
 }
@@ -165,7 +218,35 @@ static void test_vm_only_verifier(void) {
   /* Even when MW_OPT_COMPILER=0, mw_mwb_verify must reject bad buffers cleanly! */
   uint8_t garbage[128];
   memset(garbage, 0xAA, sizeof(garbage));
+#if MW_OPT_MWB_VERIFY
   MW_CHECK_EQ_U32(mw_mwb_verify(garbage, sizeof(garbage)), MW_RESULT_INVALID_BYTECODE);
+#endif
+
+  /* Hybrid ROM Core mounts cleanly in VM-only mode and exposes core classes & HOF methods! */
+  static uint8_t arena[65536];
+  MwConfig cfg;
+  mw_config_init(&cfg);
+  MwVM *vm = mw_vm_init_static(arena, sizeof(arena), &cfg);
+  MW_CHECK(vm != NULL);
+  MW_CHECK(mw_has_variable(vm, "core", "Sequence"));
+  MW_CHECK(mw_has_variable(vm, "core", "List"));
+  MW_CHECK(mw_ensure_slots(vm, 2));
+  MW_CHECK(mw_set_slot_new_list(vm, 0));
+  MW_CHECK(mw_set_slot_int(vm, 1, 30));
+  MW_CHECK(mw_insert_in_list(vm, 0, -1, 1));
+  MW_CHECK(mw_set_slot_int(vm, 1, 10));
+  MW_CHECK(mw_insert_in_list(vm, 0, -1, 1));
+  MW_CHECK(mw_set_slot_int(vm, 1, 20));
+  MW_CHECK(mw_insert_in_list(vm, 0, -1, 1));
+  MwHandle *h_sort = mw_make_call_handle(vm, "sort()");
+  MW_CHECK(h_sort != NULL);
+  MW_CHECK_EQ_U32(mw_call(vm, h_sort), MW_RESULT_OK);
+  MW_CHECK(mw_get_list_element(vm, 0, 0, 1));
+  MW_CHECK_EQ_I32(mw_get_slot_int(vm, 1), 10);
+  MW_CHECK(mw_get_list_element(vm, 0, 2, 1));
+  MW_CHECK_EQ_I32(mw_get_slot_int(vm, 1), 30);
+  mw_release_handle(vm, h_sort);
+  mw_vm_free(vm);
 }
 
 int main(void) {

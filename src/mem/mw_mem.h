@@ -110,8 +110,12 @@ struct MwVM {
   MwValue         class_table;    /* MW_OBJ_ARRAY(VAL) of RAM/ROM MwObjClass */
   uint16_t        class_count;
 
-  /* --- Foreign Finalizer Callback Table (parallel to foreign class IDs or hook) --- */
-  MwForeignFinalizeFn test_finalize_fn; /* Optional VM-level finalizer hook for unit tests/host */
+  /* --- Foreign Finalizer & Method Tables (arena-backed MW_OBJ_RAW_BYTES, zero malloc!) --- */
+  MwForeignFinalizeFn test_finalize_fn;  /* Optional VM-level finalizer hook for unit tests/host */
+  MwValue             foreign_methods;   /* MW_OBJ_RAW_BYTES of MwForeignMethodFn[] */
+  uint32_t            foreign_method_count;
+  MwValue             foreign_allocs;    /* MW_OBJ_RAW_BYTES of MwForeignMethodFn[] indexed by cid */
+  MwValue             foreign_finalizers;/* MW_OBJ_RAW_BYTES of MwForeignFinalizerFn[] indexed by cid */
 
   /* --- Const Runtime Tables (per-VM, zero mutable global state!) --- */
   const void         *prim_table;
@@ -122,12 +126,43 @@ struct MwVM {
   /* --- Mounted ROM / Flash XIP Segments (Seg 0 = built-in core singletons) --- */
   MwRomSegment    rom_images[MW_MAX_ROM_IMAGES];
   uint16_t        rom_class_base[MW_MAX_ROM_IMAGES];
+  MwValue         rom_modules;     /* Lazy MW_OBJ_ARRAY(VAL) of MwObjModule per mounted seg */
+  MwValue         rom_sym_remap;   /* Lazy MW_OBJ_ARRAY(VAL) of uint16_t[] sym remap per seg */
+  bool            has_sym_remap;   /* Fast-path guard: false when no seg remaps */
 
   /* --- Configuration & Backing Ownership --- */
   MwConfig        config;
   void           *owned_arena;    /* Non-NULL only when allocated via config.realloc_fn */
   size_t          owned_arena_sz;
+
+  /* --- Per-slot NUL-terminated unpack scratch for 32-bit inline 0..3B strings --- */
+  char            api_str_buf[8][4];
 };
+
+/* Hot VM loop fields MUST stay within 124 B for 16-bit Thumb LDR & RISC-V RVC c.lw! */
+MW_STATIC_ASSERT(offsetof(MwVM, mlc) <= 120u, mw_vm_hot_fields_fit_thumb_rvc_124b);
+
+static inline MwValue mw_rom_mod_at(const MwVM *vm, uint8_t seg) {
+  if (seg == 0u || !mw_is_ram_obj(vm->rom_modules)) {
+    return MW_VAL_NULL;
+  }
+  const MwObjArray *arr = (const MwObjArray *)(vm->heap_base + mw_as_ram_off(vm->rom_modules));
+  if (seg >= mw_arr_cap(arr)) {
+    return MW_VAL_NULL;
+  }
+  return ((const MwValue *)(arr + 1))[seg];
+}
+
+static inline MwValue mw_rom_remap_at(const MwVM *vm, uint8_t seg) {
+  if (seg == 0u || !mw_is_ram_obj(vm->rom_sym_remap)) {
+    return MW_VAL_NULL;
+  }
+  const MwObjArray *arr = (const MwObjArray *)(vm->heap_base + mw_as_ram_off(vm->rom_sym_remap));
+  if (seg >= mw_arr_cap(arr)) {
+    return MW_VAL_NULL;
+  }
+  return ((const MwValue *)(arr + 1))[seg];
+}
 
 /* ===========================================================================
  * Object Dereference Helpers (RAM + ROM Unified)

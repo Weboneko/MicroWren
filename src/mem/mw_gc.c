@@ -254,6 +254,9 @@ static void gc_mark_exec_state(MwVM *vm, const MwExecState *exec) {
     uint32_t max_r = (fn != NULL) ? (uint32_t)fn->max_regs : 0u;
     uint32_t start = f_base + num_raw;
     uint32_t end = (i + 1u < fc) ? (uint32_t)frames[i + 1u].reg_base : (f_base + max_r);
+    if (i + 1u == fc && exec->reg_top > end) {
+      end = exec->reg_top;
+    }
     for (uint32_t r = start; r < end; r++) {
       gc_mark_val(vm, regs[r].val);
     }
@@ -290,6 +293,9 @@ static void gc_fixup_exec_regs_only(const MwVM *vm, MwExecState *exec) {
     uint32_t max_r = (fn != NULL) ? (uint32_t)fn->max_regs : 0u;
     uint32_t start = f_base + num_raw;
     uint32_t end = (i + 1u < fc) ? (uint32_t)frames[i + 1u].reg_base : (f_base + max_r);
+    if (i + 1u == fc && exec->reg_top > end) {
+      end = exec->reg_top;
+    }
     for (uint32_t r = start; r < end; r++) {
       mw_gc_fix_val(h, &regs[r].val);
     }
@@ -545,6 +551,11 @@ static void gc_pass1_mark(MwVM *vm) {
   gc_mark_val(vm, vm->active_module);
   gc_mark_val(vm, vm->core_module);
   gc_mark_val(vm, vm->method_names);
+  gc_mark_val(vm, vm->foreign_methods);
+  gc_mark_val(vm, vm->foreign_allocs);
+  gc_mark_val(vm, vm->foreign_finalizers);
+  gc_mark_val(vm, vm->rom_modules);
+  gc_mark_val(vm, vm->rom_sym_remap);
 
   /* Mark class_table backing array itself (opaque — live classes are marked by instances/modules,
    * or marked here to keep registered classes alive). Keep all registered classes rooted: */
@@ -651,12 +662,28 @@ static bool gc_pass2_index(MwVM *vm, uint32_t new_base, uint32_t *out_new_top) {
     uint32_t sz = mw_obj_size(obj);
     if (mw_hdr_is_marked(obj->hdr)) {
       gc_mark_bitmap_range(h, off >> 2u, sz >> 2u, &live_words, &cur_blk);
-    } else if (mw_hdr_type(obj->hdr) == MW_OBJ_FOREIGN && vm->test_finalize_fn != NULL) {
+    } else if (mw_hdr_type(obj->hdr) == MW_OBJ_FOREIGN) {
       /* 100% UAF-free: no dead memory has been overwritten yet! */
       MwObjForeign *f = (MwObjForeign *)obj;
-      h->gc_inhibit = true;
-      vm->test_finalize_fn(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
-      h->gc_inhibit = false;
+      MwForeignFinalizerFn fin = NULL;
+      if (mw_is_ram_obj(vm->foreign_finalizers)) {
+        const MwObjRawBytes *frb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_finalizers);
+        uint32_t fcap = mw_hdr_aux24(frb->hdr) / (uint32_t)sizeof(MwForeignFinalizerFn);
+        uint16_t fcid = mw_foreign_class_id(f);
+        if (fcid < fcap) {
+          memcpy(&fin, mw_raw_data_const(frb) + (size_t)fcid * sizeof(MwForeignFinalizerFn),
+                 sizeof(MwForeignFinalizerFn));
+        }
+      }
+      if (fin != NULL) {
+        h->gc_inhibit = true;
+        fin(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
+        h->gc_inhibit = false;
+      } else if (vm->test_finalize_fn != NULL) {
+        h->gc_inhibit = true;
+        vm->test_finalize_fn(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
+        h->gc_inhibit = false;
+      }
     }
     off += sz;
   }
@@ -893,6 +920,11 @@ static void gc_pass3_fixup(MwVM *vm) {
   mw_gc_fix_val(h, &vm->active_module);
   mw_gc_fix_val(h, &vm->core_module);
   mw_gc_fix_val(h, &vm->method_names);
+  mw_gc_fix_val(h, &vm->foreign_methods);
+  mw_gc_fix_val(h, &vm->foreign_allocs);
+  mw_gc_fix_val(h, &vm->foreign_finalizers);
+  mw_gc_fix_val(h, &vm->rom_modules);
+  mw_gc_fix_val(h, &vm->rom_sym_remap);
 
   for (uint32_t i = 0u; i < vm->temp_root_top; i++) {
     mw_gc_fix_val(h, &vm->temp_roots[i]);
@@ -1054,7 +1086,14 @@ bool mw_heap_verify(const MwVM *vm) {
 
   /* 2. Check all roots point within valid heap bounds */
   if (!verify_val_in_bounds(vm, vm->fiber) || !verify_val_in_bounds(vm, vm->modules) ||
-      !verify_val_in_bounds(vm, vm->method_names) || !verify_val_in_bounds(vm, vm->class_table)) {
+      !verify_val_in_bounds(vm, vm->active_module) || !verify_val_in_bounds(vm, vm->core_module) ||
+      !verify_val_in_bounds(vm, vm->method_names) || !verify_val_in_bounds(vm, vm->class_table) ||
+      !verify_val_in_bounds(vm, vm->foreign_methods) ||
+      !verify_val_in_bounds(vm, vm->foreign_allocs) ||
+      !verify_val_in_bounds(vm, vm->foreign_finalizers)) {
+    return false;
+  }
+  if (!verify_val_in_bounds(vm, vm->rom_modules) || !verify_val_in_bounds(vm, vm->rom_sym_remap)) {
     return false;
   }
   for (uint32_t i = 0u; i < vm->temp_root_top; i++) {

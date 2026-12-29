@@ -45,6 +45,10 @@ enum {
   MW_TYPE_ID_RANGE    = 0x000Cu,
   MW_TYPE_ID_BYTEBUF  = 0x000Du,
   MW_TYPE_ID_FN       = 0x000Eu,
+  MW_TYPE_ID_LIST_I32 = 0x0010u,
+  MW_TYPE_ID_LIST_U32 = 0x0011u,
+  MW_TYPE_ID_LIST_U8  = 0x0012u,
+  MW_TYPE_ID_LIST_F32 = 0x0013u,
   MW_TYPE_ID_CLASS_BASE  = 0x0100u,
   MW_TYPE_ID_STRUCT_BASE = 0x4000u,
   MW_TYPE_FLAG_NULLABLE  = 0x8000u
@@ -53,6 +57,25 @@ enum {
 static inline bool mw_type_is_raw_scalar(MwTypeId t) {
   return t == MW_TYPE_ID_INT || t == MW_TYPE_ID_U32 || t == MW_TYPE_ID_U8 ||
          t == MW_TYPE_ID_FLOAT || t == MW_TYPE_ID_BOOL;
+}
+
+static inline bool mw_type_is_typed_list(MwTypeId t) {
+  MwTypeId b = (MwTypeId)(t & ~MW_TYPE_FLAG_NULLABLE);
+  return b >= MW_TYPE_ID_LIST_I32 && b <= MW_TYPE_ID_LIST_F32;
+}
+
+static inline MwTypeId mw_type_typed_list_elem(MwTypeId t) {
+  MwTypeId b = (MwTypeId)(t & ~MW_TYPE_FLAG_NULLABLE);
+  if (b == MW_TYPE_ID_LIST_I32) { return MW_TYPE_ID_INT; }
+  if (b == MW_TYPE_ID_LIST_U32) { return MW_TYPE_ID_U32; }
+  if (b == MW_TYPE_ID_LIST_U8)  { return MW_TYPE_ID_U8; }
+  if (b == MW_TYPE_ID_LIST_F32) { return MW_TYPE_ID_FLOAT; }
+  return MW_TYPE_ID_ANY;
+}
+
+static inline bool mw_type_is_user_class(MwTypeId t) {
+  MwTypeId b = (MwTypeId)(t & ~MW_TYPE_FLAG_NULLABLE);
+  return b >= MW_TYPE_ID_CLASS_BASE && b < MW_TYPE_ID_STRUCT_BASE;
 }
 
 static inline bool mw_type_is_struct(MwTypeId t) {

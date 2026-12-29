@@ -556,8 +556,56 @@ static bool list_grow(MwVM *vm, MwRootScope *rs, MwRoot rlist, uint32_t min_cap)
   return true;
 }
 
+static bool tlist_pack_val(const MwVM *vm, uint8_t kind, MwValue item, uint32_t *out_w) {
+  if (kind == MW_RAW_BOOL) {
+    if (!mw_is_bool(item)) { return false; }
+    *out_w = mw_as_bool(item) ? 1u : 0u;
+    return true;
+  }
+  if (!mw_is_num(vm, item)) { return false; }
+  if (kind == MW_RAW_F32) {
+    float f = (float)mw_as_num(vm, item);
+    memcpy(out_w, &f, 4u);
+    return true;
+  }
+  if (kind == MW_RAW_U32) {
+    *out_w = mw_num_to_u32(vm, item);
+    return true;
+  }
+  if (kind == MW_RAW_U8) {
+    *out_w = (uint32_t)(mw_num_to_i32(vm, item) & 0xFF);
+    return true;
+  }
+  *out_w = (uint32_t)mw_num_to_i32(vm, item);
+  return true;
+}
+
+static bool tlist_unpack_val(MwVM *vm, uint8_t kind, uint32_t w, MwValue *out) {
+  if (kind == MW_RAW_BOOL) {
+    *out = mw_bool_val(w != 0u);
+    return true;
+  }
+  if (kind == MW_RAW_F32) {
+    float f;
+    memcpy(&f, &w, 4u);
+    return mw_make_num(vm, (MwFloat)f, out);
+  }
+  if (kind == MW_RAW_U32 || kind == MW_RAW_U8) {
+    return mw_make_u32(vm, w, out);
+  }
+  int32_t i;
+  memcpy(&i, &w, 4u);
+  return mw_make_i32(vm, i, out);
+}
+
 bool mw_list_add(MwVM *vm, MwValue list_val, MwValue item) {
   MwObjList *list = (MwObjList *)mw_as_ram_ptr(vm, list_val);
+  if (MW_UNLIKELY(mw_hdr_flags(list->hdr) == MW_LIST_FLAG_TYPED_PRIM)) {
+    uint8_t kind = (uint8_t)((mw_hdr_aux24(list->hdr) >> 2u) & 0xFFu);
+    uint32_t w = 0u;
+    if (!tlist_pack_val(vm, kind, item, &w)) { return false; }
+    return mw_tlist_add_u32(vm, list_val, w);
+  }
   if (MW_LIKELY(list->count < list->capacity)) {
     MwObjArray *arr = (MwObjArray *)mw_as_ram_ptr(vm, list->data);
     mw_arr_vals(arr)[list->count++] = item;
@@ -577,8 +625,14 @@ bool mw_list_add(MwVM *vm, MwValue list_val, MwValue item) {
   return true;
 }
 
-bool mw_list_get(const MwVM *vm, MwValue list_val, int32_t index, MwValue *out) {
+bool mw_list_get(MwVM *vm, MwValue list_val, int32_t index, MwValue *out) {
   const MwObjList *list = (const MwObjList *)mw_as_obj(vm, list_val);
+  if (MW_UNLIKELY(mw_hdr_flags(list->hdr) == MW_LIST_FLAG_TYPED_PRIM)) {
+    uint8_t kind = (uint8_t)((mw_hdr_aux24(list->hdr) >> 2u) & 0xFFu);
+    uint32_t w = 0u;
+    if (!mw_tlist_get_u32(vm, list_val, index, &w)) { return false; }
+    return tlist_unpack_val(vm, kind, w, out);
+  }
   int32_t cnt = (int32_t)list->count;
   if (index < 0) {
     index += cnt;
@@ -594,6 +648,12 @@ bool mw_list_get(const MwVM *vm, MwValue list_val, int32_t index, MwValue *out) 
 
 bool mw_list_set(MwVM *vm, MwValue list_val, int32_t index, MwValue item) {
   MwObjList *list = (MwObjList *)mw_as_ram_ptr(vm, list_val);
+  if (MW_UNLIKELY(mw_hdr_flags(list->hdr) == MW_LIST_FLAG_TYPED_PRIM)) {
+    uint8_t kind = (uint8_t)((mw_hdr_aux24(list->hdr) >> 2u) & 0xFFu);
+    uint32_t w = 0u;
+    if (!tlist_pack_val(vm, kind, item, &w)) { return false; }
+    return mw_tlist_set_u32(vm, list_val, index, w);
+  }
   int32_t cnt = (int32_t)list->count;
   if (index < 0) {
     index += cnt;
@@ -1126,9 +1186,9 @@ bool mw_class_bind_method(MwVM *vm, MwValue cls_val, MwMethodEntry entry) {
     }
   }
 
-  /* Grow sorted own-method table if full */
+  /* Grow sorted own-method table if full (1.5x growth minimizes MCU SRAM slack) */
   if (cls->method_count >= cap) {
-    uint32_t new_cap = (cap < 4u) ? 4u : (cap * 2u);
+    uint32_t new_cap = (cap < 4u) ? 4u : (cap + (cap >> 1u));
     uint32_t aoff = mw_alloc_raw(
         vm, (uint32_t)sizeof(MwObjArray) + new_cap * (uint32_t)sizeof(MwMethodEntry));
     if (aoff == 0u) {
@@ -1465,6 +1525,22 @@ bool mw_new_module(MwVM *vm, MwValue name, MwValue *out) {
   m->var_count = 0u;
   *out = mw_ram_val(off);
   mw_roots_leave(&rs);
+  return true;
+}
+
+bool mw_new_foreign(MwVM *vm, uint16_t class_id, uint32_t data_size, MwValue *out) {
+  uint32_t total = (uint32_t)sizeof(MwObjForeign) + data_size;
+  uint32_t off = mw_alloc_raw(vm, total);
+  if (off == 0u) {
+    return false;
+  }
+  MwObjForeign *f = (MwObjForeign *)(vm->heap_base + off);
+  f->hdr.word = mw_hdr_make(MW_OBJ_FOREIGN, 0u, (uint32_t)class_id);
+  f->size = data_size;
+  if (data_size > 0u) {
+    memset(mw_foreign_data(f), 0, data_size);
+  }
+  *out = mw_ram_val(off);
   return true;
 }
 

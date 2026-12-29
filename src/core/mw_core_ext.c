@@ -1,5 +1,8 @@
 #include "core/mw_core_ext.h"
 #include "core/mw_fiber.h"
+#if MW_OPT_META
+#include "compiler/mw_compiler.h"
+#endif
 
 /* ===========================================================================
  * 1. Freestanding Error, Validation & Range Helpers (Zero <stdio.h>/<stdlib.h>)
@@ -3205,6 +3208,387 @@ static bool prim_ext_random_int2(MwVM *vm, uint32_t ab, uint8_t arity) {
 
 #endif /* MW_OPT_RANDOM */
 
+#if MW_OPT_BYTEBUFFER
+/* ===========================================================================
+ * 10b. ByteBuffer Wren Methods (Zero-Copy DMA & Endian-Explicit I/O)
+ * =========================================================================== */
+static bool prim_ext_bb_new(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue sz_v = mw_vm_reg_at(vm, ab + 1u)->val;
+  if (!mw_is_num(vm, sz_v)) {
+    return ext_error(vm, "ByteBuffer size must be a number.");
+  }
+  MwFloat d = mw_as_num(vm, sz_v);
+  int32_t n = mw_num_to_i32(vm, sz_v);
+  if (isnan(d) || isinf(d) || (MwFloat)n != d || n < 0 || n > 0x00FFFFFF) {
+    return ext_error(vm, "ByteBuffer size must be a non-negative integer.");
+  }
+  MwValue bb = MW_VAL_NULL;
+  if (!mw_new_bytebuf(vm, (uint32_t)n, &bb)) { return false; }
+  mw_vm_reg_at(vm, ab)->val = bb;
+  return true;
+}
+
+static bool prim_ext_bb_count(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue v = mw_vm_reg_at(vm, ab)->val;
+  if (!mw_is_obj(v) || mw_hdr_type(mw_as_obj(vm, v)->hdr) != MW_OBJ_BYTEBUF) {
+    return ext_error(vm, "Receiver must be a ByteBuffer.");
+  }
+  uint32_t len = ((const MwObjByteBuf *)mw_as_obj(vm, v))->length;
+  MwValue out = MW_VAL_NULL;
+  if (!mw_make_u32(vm, len, &out)) { return false; }
+  mw_vm_reg_at(vm, ab)->val = out;
+  return true;
+}
+
+static bool prim_ext_bb_is_empty(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue v = mw_vm_reg_at(vm, ab)->val;
+  if (!mw_is_obj(v) || mw_hdr_type(mw_as_obj(vm, v)->hdr) != MW_OBJ_BYTEBUF) {
+    return ext_error(vm, "Receiver must be a ByteBuffer.");
+  }
+  uint32_t len = ((const MwObjByteBuf *)mw_as_obj(vm, v))->length;
+  mw_vm_reg_at(vm, ab)->val = mw_bool_val(len == 0u);
+  return true;
+}
+
+static bool bb_extract_offset(MwVM *vm, MwValue iv, uint32_t *out_off) {
+  if (!mw_is_num(vm, iv)) {
+    return ext_error(vm, "Offset must be a number.");
+  }
+  MwFloat d = mw_as_num(vm, iv);
+  int32_t i = mw_num_to_i32(vm, iv);
+  if (isnan(d) || isinf(d) || (MwFloat)i != d || i < 0) {
+    return ext_error(vm, "Offset must be a non-negative integer.");
+  }
+  *out_off = (uint32_t)i;
+  return true;
+}
+
+static bool bb_read_int_prim(MwVM *vm, uint32_t ab, uint8_t width, bool is_signed, bool is_be) {
+  MwValue bb = mw_vm_reg_at(vm, ab)->val;
+  uint32_t off = 0u;
+  if (!bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 1u)->val, &off)) { return false; }
+  int32_t si = 0;
+  uint32_t ui = 0u;
+  if (!mw_bb_read_int(vm, bb, off, width, is_signed, is_be, is_signed ? &si : NULL,
+                      is_signed ? NULL : &ui)) {
+    return ext_error(vm, "ByteBuffer offset out of bounds or detached.");
+  }
+  MwValue out = MW_VAL_NULL;
+  if (is_signed) {
+    if (!mw_make_i32(vm, si, &out)) { return false; }
+  } else {
+    if (!mw_make_u32(vm, ui, &out)) { return false; }
+  }
+  mw_vm_reg_at(vm, ab)->val = out;
+  return true;
+}
+
+static bool bb_write_int_prim(MwVM *vm, uint32_t ab, uint8_t width, bool is_be) {
+  MwValue bb = mw_vm_reg_at(vm, ab)->val;
+  uint32_t off = 0u;
+  if (!bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 1u)->val, &off)) { return false; }
+  MwValue vv = mw_vm_reg_at(vm, ab + 2u)->val;
+  if (!mw_is_num(vm, vv)) { return ext_error(vm, "Value must be a number."); }
+  uint32_t raw = mw_num_to_u32(vm, vv);
+  if (!mw_bb_write_int(vm, bb, off, width, is_be, raw)) {
+    return ext_error(vm, "ByteBuffer write out of bounds, read-only, or detached.");
+  }
+  mw_vm_reg_at(vm, ab)->val = vv;
+  return true;
+}
+
+static bool prim_ext_bb_read_i8(MwVM *vm, uint32_t ab, uint8_t arity)    { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 1u, true,  false); }
+static bool prim_ext_bb_read_u8(MwVM *vm, uint32_t ab, uint8_t arity)    { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 1u, false, false); }
+static bool prim_ext_bb_read_i16le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 2u, true,  false); }
+static bool prim_ext_bb_read_i16be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 2u, true,  true);  }
+static bool prim_ext_bb_read_u16le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 2u, false, false); }
+static bool prim_ext_bb_read_u16be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 2u, false, true);  }
+static bool prim_ext_bb_read_i32le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 4u, true,  false); }
+static bool prim_ext_bb_read_i32be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 4u, true,  true);  }
+static bool prim_ext_bb_read_u32le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 4u, false, false); }
+static bool prim_ext_bb_read_u32be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_read_int_prim(vm, ab, 4u, false, true);  }
+
+static bool prim_ext_bb_write_i8(MwVM *vm, uint32_t ab, uint8_t arity)    { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 1u, false); }
+static bool prim_ext_bb_write_u8(MwVM *vm, uint32_t ab, uint8_t arity)    { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 1u, false); }
+static bool prim_ext_bb_write_i16le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 2u, false); }
+static bool prim_ext_bb_write_i16be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 2u, true);  }
+static bool prim_ext_bb_write_u16le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 2u, false); }
+static bool prim_ext_bb_write_u16be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 2u, true);  }
+static bool prim_ext_bb_write_i32le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 4u, false); }
+static bool prim_ext_bb_write_i32be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 4u, true);  }
+static bool prim_ext_bb_write_u32le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 4u, false); }
+static bool prim_ext_bb_write_u32be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_int_prim(vm, ab, 4u, true);  }
+
+static bool bb_read_f32_prim(MwVM *vm, uint32_t ab, bool is_be) {
+  MwValue bb = mw_vm_reg_at(vm, ab)->val;
+  uint32_t off = 0u;
+  if (!bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 1u)->val, &off)) { return false; }
+  float f = 0.0f;
+  if (!mw_bb_read_f32(vm, bb, off, is_be, &f)) {
+    return ext_error(vm, "ByteBuffer offset out of bounds or detached.");
+  }
+  MwValue out = MW_VAL_NULL;
+  if (!mw_make_num(vm, (MwFloat)f, &out)) { return false; }
+  mw_vm_reg_at(vm, ab)->val = out;
+  return true;
+}
+
+static bool bb_write_f32_prim(MwVM *vm, uint32_t ab, bool is_be) {
+  MwValue bb = mw_vm_reg_at(vm, ab)->val;
+  uint32_t off = 0u;
+  if (!bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 1u)->val, &off)) { return false; }
+  MwValue vv = mw_vm_reg_at(vm, ab + 2u)->val;
+  if (!mw_is_num(vm, vv)) { return ext_error(vm, "Value must be a number."); }
+  if (!mw_bb_write_f32(vm, bb, off, is_be, (float)mw_as_num(vm, vv))) {
+    return ext_error(vm, "ByteBuffer write out of bounds, read-only, or detached.");
+  }
+  mw_vm_reg_at(vm, ab)->val = vv;
+  return true;
+}
+
+static bool prim_ext_bb_read_f32le(MwVM *vm, uint32_t ab, uint8_t arity)  { MW_UNUSED(arity); return bb_read_f32_prim(vm, ab, false); }
+static bool prim_ext_bb_read_f32be(MwVM *vm, uint32_t ab, uint8_t arity)  { MW_UNUSED(arity); return bb_read_f32_prim(vm, ab, true);  }
+static bool prim_ext_bb_write_f32le(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_f32_prim(vm, ab, false); }
+static bool prim_ext_bb_write_f32be(MwVM *vm, uint32_t ab, uint8_t arity) { MW_UNUSED(arity); return bb_write_f32_prim(vm, ab, true);  }
+
+static bool prim_ext_bb_slice(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue bb = mw_vm_reg_at(vm, ab)->val;
+  uint32_t off = 0u, len = 0u;
+  if (!bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 1u)->val, &off) ||
+      !bb_extract_offset(vm, mw_vm_reg_at(vm, ab + 2u)->val, &len)) {
+    return false;
+  }
+  MwValue out = MW_VAL_NULL;
+  if (!mw_bb_slice(vm, bb, off, len, &out)) {
+    return ext_error(vm, "ByteBuffer slice out of bounds or detached.");
+  }
+  mw_vm_reg_at(vm, ab)->val = out;
+  return true;
+}
+
+static bool prim_ext_bb_fill(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue bb_v = mw_vm_reg_at(vm, ab)->val;
+  MwValue bv = mw_vm_reg_at(vm, ab + 1u)->val;
+  if (!mw_is_num(vm, bv)) { return ext_error(vm, "Fill value must be a number."); }
+  if (!mw_is_ram_obj(bb_v) || mw_hdr_type(mw_as_obj(vm, bb_v)->hdr) != MW_OBJ_BYTEBUF) {
+    return ext_error(vm, "Receiver must be a ByteBuffer.");
+  }
+  MwObjByteBuf *bb = (MwObjByteBuf *)mw_as_ram_ptr(vm, bb_v);
+  uint32_t mode = mw_hdr_flags(bb->hdr);
+  if (mode == MW_BB_MODE_DETACHED || mode == MW_BB_MODE_VIEW_RO) {
+    return ext_error(vm, "ByteBuffer is read-only or detached.");
+  }
+  uint8_t byte_val = (uint8_t)(mw_num_to_u32(vm, bv) & 0xFFu);
+  if (bb->length > 0u) {
+    uint8_t *dst = (mode == MW_BB_MODE_OWNED)
+                       ? (mw_raw_data((MwObjRawBytes *)mw_as_ram_ptr(vm, bb->backing)) + bb->offset)
+                       : bb->ext_ptr;
+    memset(dst, byte_val, bb->length);
+  }
+  mw_vm_reg_at(vm, ab)->val = bb_v;
+  return true;
+}
+
+static bool prim_ext_bb_iterate(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue bb_v = mw_vm_reg_at(vm, ab)->val;
+  MwValue iv = mw_vm_reg_at(vm, ab + 1u)->val;
+  if (!mw_is_obj(bb_v) || mw_hdr_type(mw_as_obj(vm, bb_v)->hdr) != MW_OBJ_BYTEBUF) {
+    return ext_error(vm, "Receiver must be a ByteBuffer.");
+  }
+  const MwObjByteBuf *bb = (const MwObjByteBuf *)mw_as_obj(vm, bb_v);
+  if (mw_hdr_flags(bb->hdr) == MW_BB_MODE_DETACHED || bb->length == 0u) {
+    mw_vm_reg_at(vm, ab)->val = MW_VAL_FALSE;
+    return true;
+  }
+  uint32_t next_i = 0u;
+  if (!mw_is_null(iv)) {
+    if (!mw_is_num(vm, iv)) { return ext_error(vm, "Iterator must be a number."); }
+    int32_t cur = mw_num_to_i32(vm, iv);
+    if (cur < 0 || (uint32_t)(cur + 1) >= bb->length) {
+      mw_vm_reg_at(vm, ab)->val = MW_VAL_FALSE;
+      return true;
+    }
+    next_i = (uint32_t)(cur + 1);
+  }
+  MwValue out = MW_VAL_NULL;
+  if (!mw_make_u32(vm, next_i, &out)) { return false; }
+  mw_vm_reg_at(vm, ab)->val = out;
+  return true;
+}
+
+static bool prim_ext_bb_to_string(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue s = MW_VAL_NULL;
+  if (!mw_make_cstring(vm, "instance of ByteBuffer", &s)) { return false; }
+  mw_vm_reg_at(vm, ab)->val = s;
+  return true;
+}
+#endif /* MW_OPT_BYTEBUFFER */
+
+#if MW_OPT_META
+/* ===========================================================================
+ * 10c. Optional Wren Meta Module (Meta.compile / compileExpression / eval / getModuleVariables)
+ * =========================================================================== */
+static bool meta_compile_helper(MwVM *vm, uint32_t ab, bool is_expr, bool exec_now) {
+  MwValue src_v = mw_vm_reg_at(vm, ab + 1u)->val;
+  if (!mw_is_string(vm, src_v)) {
+    return ext_error(vm, "Source code must be a string.");
+  }
+  MwRootScope rs = mw_roots_enter(vm);
+  MwRoot rsrc = mw_root_push(&rs, src_v);
+
+  uint8_t sc[4];
+  MwStrSlice sl = mw_str_view(vm, mw_root_get(&rs, rsrc), sc);
+  MwValue fn_val = MW_VAL_NULL;
+  MwResult cr = MW_RESULT_COMPILE_ERROR;
+
+  if (is_expr) {
+    uint32_t wrap_len = sl.len + 10u;
+    uint32_t woff = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + wrap_len + 1u);
+    if (woff == 0u) {
+      mw_roots_leave(&rs);
+      return false;
+    }
+    MwObjRawBytes *wrb = (MwObjRawBytes *)(vm->heap_base + woff);
+    wrb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, wrap_len + 1u);
+    MwRoot rw = mw_root_push(&rs, mw_ram_val(woff));
+    sl = mw_str_view(vm, mw_root_get(&rs, rsrc), sc);
+    uint8_t *dst = mw_raw_data((MwObjRawBytes *)mw_as_ram_ptr(vm, mw_root_get(&rs, rw)));
+    memcpy(dst, "return (", 8u);
+    if (sl.len > 0u) { memcpy(dst + 8u, sl.ptr, sl.len); }
+    dst[8u + sl.len] = ')';
+    dst[9u + sl.len] = '\n';
+    dst[10u + sl.len] = '\0';
+
+    bool prev_inh = vm->heap.gc_inhibit;
+    vm->heap.gc_inhibit = true;
+    const char *p = (const char *)mw_raw_data((MwObjRawBytes *)mw_as_ram_ptr(vm, mw_root_get(&rs, rw)));
+    cr = mw_compile_source(vm, "<meta>", p, (size_t)wrap_len, &fn_val);
+    vm->heap.gc_inhibit = prev_inh;
+  } else {
+    bool prev_inh = vm->heap.gc_inhibit;
+    vm->heap.gc_inhibit = true;
+    sl = mw_str_view(vm, mw_root_get(&rs, rsrc), sc);
+    cr = mw_compile_source(vm, "<meta>", (const char *)sl.ptr, (size_t)sl.len, &fn_val);
+    vm->heap.gc_inhibit = prev_inh;
+  }
+
+  if (cr != MW_RESULT_OK) {
+    mw_roots_leave(&rs);
+    if (cr == MW_RESULT_OUT_OF_MEMORY) { return false; }
+    if (exec_now) {
+      return ext_error(vm, "Could not compile source code.");
+    }
+    mw_vm_reg_at(vm, ab)->val = MW_VAL_NULL;
+    return true;
+  }
+
+  MwRoot rfn = mw_root_push(&rs, fn_val);
+  if (exec_now) {
+    MwValue saved_mod = vm->active_module;
+    MwRoot rsmod = mw_root_push(&rs, saved_mod);
+    MwValue cl_v = MW_VAL_NULL;
+    if (!mw_new_closure(vm, mw_root_get(&rs, rfn), 0u, &cl_v)) {
+      mw_roots_leave(&rs);
+      return false;
+    }
+    MwRoot rcl = mw_root_push(&rs, cl_v);
+#if MW_OPT_FIBERS
+    MwValue prev_fib = vm->fiber;
+    MwRoot rpf = mw_root_push(&rs, prev_fib);
+    MwReg eval_res;
+    eval_res.val = MW_VAL_NULL;
+    MwResult er = mw_vm_exec_fn(vm, mw_root_get(&rs, rcl), &eval_res);
+    vm->fiber = mw_root_get(&rs, rpf);
+    vm->active_module = mw_root_get(&rs, rsmod);
+    if (er != MW_RESULT_OK) {
+      mw_roots_leave(&rs);
+      return false;
+    }
+    mw_vm_reg_at(vm, ab)->val = eval_res.val;
+#else
+    mw_vm_reg_at(vm, ab)->val = MW_VAL_NULL;
+#endif
+    mw_roots_leave(&rs);
+    return true;
+  }
+
+  MwValue cl = MW_VAL_NULL;
+  if (!mw_new_closure(vm, mw_root_get(&rs, rfn), 0u, &cl)) {
+    mw_roots_leave(&rs);
+    return false;
+  }
+  mw_vm_reg_at(vm, ab)->val = cl;
+  mw_roots_leave(&rs);
+  return true;
+}
+
+static bool prim_ext_meta_compile(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  return meta_compile_helper(vm, ab, false, false);
+}
+
+static bool prim_ext_meta_compile_expr(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  return meta_compile_helper(vm, ab, true, false);
+}
+
+static bool prim_ext_meta_eval(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  return meta_compile_helper(vm, ab, false, true);
+}
+
+static bool prim_ext_meta_get_mod_vars(MwVM *vm, uint32_t ab, uint8_t arity) {
+  MW_UNUSED(arity);
+  MwValue mname = mw_vm_reg_at(vm, ab + 1u)->val;
+  if (!mw_is_string(vm, mname)) {
+    return ext_error(vm, "Module name must be a string.");
+  }
+  MwValue mod_v = MW_VAL_NULL;
+  bool found = false;
+  if (mw_is_obj(vm->modules)) {
+    (void)mw_map_get(vm, vm->modules, mname, &mod_v, &found);
+  }
+  if (!found || !mw_is_obj(mod_v)) {
+    mw_vm_reg_at(vm, ab)->val = MW_VAL_NULL;
+    return true;
+  }
+  MwRootScope rs = mw_roots_enter(vm);
+  MwRoot rmod = mw_root_push(&rs, mod_v);
+  MwValue list = MW_VAL_NULL;
+  if (!mw_new_list(vm, 4u, &list)) {
+    mw_roots_leave(&rs);
+    return false;
+  }
+  MwRoot rlist = mw_root_push(&rs, list);
+  const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mw_root_get(&rs, rmod));
+  if (mw_is_obj(mo->var_names)) {
+    uint32_t lim = mo->var_count;
+    for (uint32_t i = 0u; i < lim; i++) {
+      mo = (const MwObjModule *)mw_as_obj(vm, mw_root_get(&rs, rmod));
+      const MwObjArray *narr = (const MwObjArray *)mw_as_obj(vm, mo->var_names);
+      if (i >= mw_arr_cap(narr)) { break; }
+      MwValue vn = ((const MwValue *)(narr + 1))[i];
+      if (mw_is_string(vm, vn)) {
+        if (!mw_list_add(vm, mw_root_get(&rs, rlist), vn)) {
+          mw_roots_leave(&rs);
+          return false;
+        }
+      }
+    }
+  }
+  mw_vm_reg_at(vm, ab)->val = mw_root_get(&rs, rlist);
+  mw_roots_leave(&rs);
+  return true;
+}
+#endif /* MW_OPT_META */
+
 /* ===========================================================================
  * 11. Immutable Extended Primitive Table
  * =========================================================================== */
@@ -3378,6 +3762,45 @@ enum {
   EP_RAND_INT1,
   EP_RAND_INT2,
 #endif
+#if MW_OPT_BYTEBUFFER
+  EP_BB_NEW,
+  EP_BB_COUNT,
+  EP_BB_IS_EMPTY,
+  EP_BB_READ_I8,
+  EP_BB_READ_U8,
+  EP_BB_READ_I16LE,
+  EP_BB_READ_I16BE,
+  EP_BB_READ_U16LE,
+  EP_BB_READ_U16BE,
+  EP_BB_READ_I32LE,
+  EP_BB_READ_I32BE,
+  EP_BB_READ_U32LE,
+  EP_BB_READ_U32BE,
+  EP_BB_READ_F32LE,
+  EP_BB_READ_F32BE,
+  EP_BB_WRITE_I8,
+  EP_BB_WRITE_U8,
+  EP_BB_WRITE_I16LE,
+  EP_BB_WRITE_I16BE,
+  EP_BB_WRITE_U16LE,
+  EP_BB_WRITE_U16BE,
+  EP_BB_WRITE_I32LE,
+  EP_BB_WRITE_I32BE,
+  EP_BB_WRITE_U32LE,
+  EP_BB_WRITE_U32BE,
+  EP_BB_WRITE_F32LE,
+  EP_BB_WRITE_F32BE,
+  EP_BB_SLICE,
+  EP_BB_FILL,
+  EP_BB_ITERATE,
+  EP_BB_TO_STRING,
+#endif
+#if MW_OPT_META
+  EP_META_COMPILE,
+  EP_META_COMPILE_EXPR,
+  EP_META_EVAL,
+  EP_META_GET_MOD_VARS,
+#endif
   EP_COUNT
 };
 
@@ -3530,9 +3953,8 @@ static const MwPrimitiveFn k_ext_prims[EP_COUNT + MW_FIBER_PRIM_COUNT] = {
   prim_ext_sys_print_all,
   prim_ext_sys_write,
   prim_ext_sys_write_all,
-  prim_ext_sys_write_string
+  prim_ext_sys_write_string,
 #if MW_OPT_RANDOM
-  ,
   prim_ext_random_new0,
   prim_ext_random_new1,
   prim_ext_random_float0,
@@ -3541,6 +3963,45 @@ static const MwPrimitiveFn k_ext_prims[EP_COUNT + MW_FIBER_PRIM_COUNT] = {
   prim_ext_random_int0,
   prim_ext_random_int1,
   prim_ext_random_int2,
+#endif
+#if MW_OPT_BYTEBUFFER
+  prim_ext_bb_new,
+  prim_ext_bb_count,
+  prim_ext_bb_is_empty,
+  prim_ext_bb_read_i8,
+  prim_ext_bb_read_u8,
+  prim_ext_bb_read_i16le,
+  prim_ext_bb_read_i16be,
+  prim_ext_bb_read_u16le,
+  prim_ext_bb_read_u16be,
+  prim_ext_bb_read_i32le,
+  prim_ext_bb_read_i32be,
+  prim_ext_bb_read_u32le,
+  prim_ext_bb_read_u32be,
+  prim_ext_bb_read_f32le,
+  prim_ext_bb_read_f32be,
+  prim_ext_bb_write_i8,
+  prim_ext_bb_write_u8,
+  prim_ext_bb_write_i16le,
+  prim_ext_bb_write_i16be,
+  prim_ext_bb_write_u16le,
+  prim_ext_bb_write_u16be,
+  prim_ext_bb_write_i32le,
+  prim_ext_bb_write_i32be,
+  prim_ext_bb_write_u32le,
+  prim_ext_bb_write_u32be,
+  prim_ext_bb_write_f32le,
+  prim_ext_bb_write_f32be,
+  prim_ext_bb_slice,
+  prim_ext_bb_fill,
+  prim_ext_bb_iterate,
+  prim_ext_bb_to_string,
+#endif
+#if MW_OPT_META
+  prim_ext_meta_compile,
+  prim_ext_meta_compile_expr,
+  prim_ext_meta_eval,
+  prim_ext_meta_get_mod_vars,
 #endif
 #if MW_OPT_FIBERS
   MW_FIBER_PRIM_TABLE_ENTRIES
@@ -3643,14 +4104,15 @@ static bool ext_bind_both(MwVM *vm, uint16_t cid, uint16_t fixed_sym, const char
          ext_bind_named(vm, cid, sig, arity, prim_idx);
 }
 
-#if MW_OPT_RANDOM
-static bool ext_register_random_module(MwVM *vm, uint16_t rand_cid) {
+#if MW_OPT_RANDOM || MW_OPT_META
+static bool ext_register_single_class_module(MwVM *vm, const char *mod_cstr,
+                                             const char *cls_cstr, uint16_t cls_cid) {
   if (!mw_is_ram_obj(vm->modules)) {
     return true;
   }
   MwRootScope rs = mw_roots_enter(vm);
   MwValue mod_name = MW_VAL_NULL;
-  if (!mw_make_cstring(vm, "random", &mod_name)) {
+  if (!mw_make_cstring(vm, mod_cstr, &mod_name)) {
     mw_roots_leave(&rs);
     return false;
   }
@@ -3664,7 +4126,7 @@ static bool ext_register_random_module(MwVM *vm, uint16_t rand_cid) {
   MwRoot rmod = mw_root_push(&rs, mod_v);
 
   MwValue var_name = MW_VAL_NULL;
-  if (!mw_make_cstring(vm, "Random", &var_name)) {
+  if (!mw_make_cstring(vm, cls_cstr, &var_name)) {
     mw_roots_leave(&rs);
     return false;
   }
@@ -3677,7 +4139,7 @@ static bool ext_register_random_module(MwVM *vm, uint16_t rand_cid) {
   }
   MwObjArray *varr = (MwObjArray *)(vm->heap_base + voff);
   varr->hdr.word = mw_hdr_make(MW_OBJ_ARRAY, MW_ARR_KIND_VAL, 1u);
-  mw_arr_vals(varr)[0] = ext_class_at(vm, rand_cid);
+  mw_arr_vals(varr)[0] = ext_class_at(vm, cls_cid);
   MwRoot rvars = mw_root_push(&rs, mw_ram_val(voff));
 
   uint32_t noff = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjArray) + (uint32_t)sizeof(MwValue));
@@ -3698,12 +4160,12 @@ static bool ext_register_random_module(MwVM *vm, uint16_t rand_cid) {
   mw_roots_leave(&rs);
   return ok;
 }
-#endif /* MW_OPT_RANDOM */
+#endif
 
 bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
   /* 1. Ensure every core class has its Wren 0.4 metaclass wired to Class. */
   uint16_t meta_obj = 0u, meta_num = 0u, meta_str = 0u;
-  uint16_t meta_list = 0u, meta_map = 0u, meta_fn = 0u, meta_sys = 0u;
+  uint16_t meta_list = 0u, meta_map = 0u, meta_fn = 0u, meta_sys = 0u, meta_bb = 0u;
   if (!ext_ensure_metaclass(vm, MW_CLS_CLASS,    NULL)       ||
       !ext_ensure_metaclass(vm, MW_CLS_OBJECT,   &meta_obj)  ||
       !ext_ensure_metaclass(vm, MW_CLS_BOOL,     NULL)       ||
@@ -3716,10 +4178,15 @@ bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
       !ext_ensure_metaclass(vm, MW_CLS_RANGE,    NULL)       ||
       !ext_ensure_metaclass(vm, MW_CLS_FN,       &meta_fn)   ||
       !ext_ensure_metaclass(vm, MW_CLS_FIBER,    NULL)       ||
-      !ext_ensure_metaclass(vm, MW_CLS_SYSTEM,   &meta_sys)  ||
-      !ext_ensure_metaclass(vm, MW_CLS_BYTEBUF,  NULL)) {
+      !ext_ensure_metaclass(vm, MW_CLS_SYSTEM,   &meta_sys)) {
     return false;
   }
+#if MW_OPT_BYTEBUFFER
+  if (!ext_ensure_metaclass(vm, MW_CLS_BYTEBUF, &meta_bb)) {
+    return false;
+  }
+#endif
+  MW_UNUSED(meta_bb);
 
   /* 2. Object, Class, Bool, Null, Fn */
   if (!ext_bind_named(vm, meta_obj,      "same(_,_)", 2u, base + EP_OBJ_SAME) ||
@@ -3753,6 +4220,7 @@ bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
       !ext_bind_named(vm, meta_num,   "maxSafeInteger", 0u, base + EP_NUM_MAX_SAFE) ||
       !ext_bind_named(vm, meta_num,   "minSafeInteger", 0u, base + EP_NUM_MIN_SAFE) ||
       !ext_bind_named(vm, meta_num,   "fromString(_)",  1u, base + EP_NUM_FROM_STRING) ||
+#if MW_OPT_NUM_MATH
       !ext_bind_named(vm, MW_CLS_NUM, "acos",           0u, base + EP_NUM_ACOS) ||
       !ext_bind_named(vm, MW_CLS_NUM, "asin",           0u, base + EP_NUM_ASIN) ||
       !ext_bind_named(vm, MW_CLS_NUM, "atan",           0u, base + EP_NUM_ATAN) ||
@@ -3765,6 +4233,7 @@ bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
       !ext_bind_named(vm, MW_CLS_NUM, "log2",           0u, base + EP_NUM_LOG2) ||
       !ext_bind_named(vm, MW_CLS_NUM, "exp",            0u, base + EP_NUM_EXP) ||
       !ext_bind_named(vm, MW_CLS_NUM, "pow(_)",         1u, base + EP_NUM_POW) ||
+#endif
       !ext_bind_named(vm, MW_CLS_NUM, "sign",           0u, base + EP_NUM_SIGN) ||
       !ext_bind_named(vm, MW_CLS_NUM, "fraction",       0u, base + EP_NUM_FRACTION) ||
       !ext_bind_named(vm, MW_CLS_NUM, "min(_)",         1u, base + EP_NUM_MIN) ||
@@ -3928,7 +4397,78 @@ bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
         !ext_bind_named(vm, rand_cid,  "int()",       0u, base + EP_RAND_INT0) ||
         !ext_bind_named(vm, rand_cid,  "int(_)",      1u, base + EP_RAND_INT1) ||
         !ext_bind_named(vm, rand_cid,  "int(_,_)",    2u, base + EP_RAND_INT2) ||
-        !ext_register_random_module(vm, rand_cid)) {
+        !ext_register_single_class_module(vm, "random", "Random", rand_cid)) {
+      return false;
+    }
+  }
+#endif
+
+#if MW_OPT_BYTEBUFFER
+  /* 10. ByteBuffer Wren API (zero-copy DMA & endian-explicit I/O) */
+  if (!ext_bind_named(vm, meta_bb,       "new(_)",         1u, base + EP_BB_NEW) ||
+      !ext_bind_sym  (vm, MW_CLS_BYTEBUF, MW_SYM_COUNT,    0u, base + EP_BB_COUNT) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "isEmpty",       0u, base + EP_BB_IS_EMPTY) ||
+      !ext_bind_both (vm, MW_CLS_BYTEBUF, MW_SYM_SUBSCRIPT_GET, "[_]",     1u, base + EP_BB_READ_U8) ||
+      !ext_bind_both (vm, MW_CLS_BYTEBUF, MW_SYM_SUBSCRIPT_SET, "[_]=(_)", 2u, base + EP_BB_WRITE_U8) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readI8(_)",     1u, base + EP_BB_READ_I8) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readU8(_)",     1u, base + EP_BB_READ_U8) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readI16LE(_)",  1u, base + EP_BB_READ_I16LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readI16BE(_)",  1u, base + EP_BB_READ_I16BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readU16LE(_)",  1u, base + EP_BB_READ_U16LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readU16BE(_)",  1u, base + EP_BB_READ_U16BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readI32LE(_)",  1u, base + EP_BB_READ_I32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readI32BE(_)",  1u, base + EP_BB_READ_I32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readU32LE(_)",  1u, base + EP_BB_READ_U32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readU32BE(_)",  1u, base + EP_BB_READ_U32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readF32LE(_)",  1u, base + EP_BB_READ_F32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "readF32BE(_)",  1u, base + EP_BB_READ_F32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeI8(_,_)",  2u, base + EP_BB_WRITE_I8) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeU8(_,_)",  2u, base + EP_BB_WRITE_U8) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeI16LE(_,_)", 2u, base + EP_BB_WRITE_I16LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeI16BE(_,_)", 2u, base + EP_BB_WRITE_I16BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeU16LE(_,_)", 2u, base + EP_BB_WRITE_U16LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeU16BE(_,_)", 2u, base + EP_BB_WRITE_U16BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeI32LE(_,_)", 2u, base + EP_BB_WRITE_I32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeI32BE(_,_)", 2u, base + EP_BB_WRITE_I32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeU32LE(_,_)", 2u, base + EP_BB_WRITE_U32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeU32BE(_,_)", 2u, base + EP_BB_WRITE_U32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeF32LE(_,_)", 2u, base + EP_BB_WRITE_F32LE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "writeF32BE(_,_)", 2u, base + EP_BB_WRITE_F32BE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "slice(_,_)",    2u, base + EP_BB_SLICE) ||
+      !ext_bind_named(vm, MW_CLS_BYTEBUF, "fill(_)",       1u, base + EP_BB_FILL) ||
+      !ext_bind_both (vm, MW_CLS_BYTEBUF, MW_SYM_ITERATE,        "iterate(_)",       1u, base + EP_BB_ITERATE) ||
+      !ext_bind_both (vm, MW_CLS_BYTEBUF, MW_SYM_ITERATOR_VALUE, "iteratorValue(_)", 1u, base + EP_BB_READ_U8) ||
+      !ext_bind_sym  (vm, MW_CLS_BYTEBUF, MW_SYM_TO_STRING,      0u, base + EP_BB_TO_STRING)) {
+    return false;
+  }
+#endif
+
+#if MW_OPT_META
+  /* 11. Optional Wren Meta module (`import "meta" for Meta`) */
+  {
+    MwRootScope rs = mw_roots_enter(vm);
+    MwValue mname = MW_VAL_NULL;
+    if (!mw_make_cstring(vm, "Meta", &mname)) {
+      mw_roots_leave(&rs);
+      return false;
+    }
+    MwRoot rmname = mw_root_push(&rs, mname);
+    uint16_t meta_cid = 0xFFFFu;
+    MwValue meta_cls = MW_VAL_NULL;
+    if (!mw_new_class(vm, mw_root_get(&rs, rmname), ext_class_at(vm, MW_CLS_OBJECT),
+                      0u, 0u, false, &meta_cid, &meta_cls)) {
+      mw_roots_leave(&rs);
+      return false;
+    }
+    mw_roots_leave(&rs);
+
+    uint16_t meta_meta = 0u;
+    if (!ext_ensure_metaclass(vm, meta_cid, &meta_meta) ||
+        !ext_bind_named(vm, meta_meta, "compile(_)",            1u, base + EP_META_COMPILE) ||
+        !ext_bind_named(vm, meta_meta, "compileExpression(_)",  1u, base + EP_META_COMPILE_EXPR) ||
+        !ext_bind_named(vm, meta_meta, "eval(_)",               1u, base + EP_META_EVAL) ||
+        !ext_bind_named(vm, meta_meta, "getModuleVariables(_)", 1u, base + EP_META_GET_MOD_VARS) ||
+        !ext_register_single_class_module(vm, "meta", "Meta", meta_cid)) {
       return false;
     }
   }
@@ -3937,328 +4477,18 @@ bool mw_core_ext_bind_all(MwVM *vm, uint32_t base) {
   return true;
 }
 
-/* ===========================================================================
- * 13. Strict-C99 Chunked Wren 0.4 Sequence / HOF / Helper-Class Source
- * Each chunk literal is strictly < 2048 bytes (ISO C99 max is 4095 bytes).
- * =========================================================================== */
-
-#define MW_EXT_WREN_CHUNK_0 \
-  "class Sequence {\n" \
-  "all(f) {\n" \
-  "var r = true\n" \
-  "for (e in this) {\n" \
-  "r = f.call(e)\n" \
-  "if (!r) return r\n" \
-  "}\n" \
-  "return r\n" \
-  "}\n" \
-  "any(f) {\n" \
-  "var r = false\n" \
-  "for (e in this) {\n" \
-  "r = f.call(e)\n" \
-  "if (r) return r\n" \
-  "}\n" \
-  "return r\n" \
-  "}\n" \
-  "contains(x) {\n" \
-  "for (e in this) {\n" \
-  "if (x == e) return true\n" \
-  "}\n" \
-  "return false\n" \
-  "}\n" \
-  "count {\n" \
-  "var r = 0\n" \
-  "for (e in this) r = r + 1\n" \
-  "return r\n" \
-  "}\n" \
-  "count(f) {\n" \
-  "var r = 0\n" \
-  "for (e in this) {\n" \
-  "if (f.call(e)) r = r + 1\n" \
-  "}\n" \
-  "return r\n" \
-  "}\n" \
-  "each(f) {\n" \
-  "for (e in this) f.call(e)\n" \
-  "}\n" \
-  "isEmpty { iterate(null) ? false : true }\n" \
-  "map(fn) { MapSequence.new(this, fn) }\n" \
-  "skip(n) {\n" \
-  "if (!(n is Num) || !n.isInteger || n < 0) Fiber.abort(\"Count must be a non-negative integer.\")\n" \
-  "return SkipSequence.new(this, n)\n" \
-  "}\n" \
-  "take(n) {\n" \
-  "if (!(n is Num) || !n.isInteger || n < 0) Fiber.abort(\"Count must be a non-negative integer.\")\n" \
-  "return TakeSequence.new(this, n)\n" \
-  "}\n" \
-  "where(p) { WhereSequence.new(this, p) }\n" \
-  "reduce(acc, f) {\n" \
-  "for (e in this) acc = f.call(acc, e)\n" \
-  "return acc\n" \
-  "}\n" \
-  "reduce(f) {\n" \
-  "var i = iterate(null)\n" \
-  "if (!i) Fiber.abort(\"Can't reduce an empty sequence.\")\n" \
-  "var r = iteratorValue(i)\n" \
-  "i = iterate(i)\n" \
-  "while (i) {\n" \
-  "r = f.call(r, iteratorValue(i))\n" \
-  "i = iterate(i)\n" \
-  "}\n" \
-  "return r\n" \
-  "}\n" \
-  "join() { join(\"\") }\n" \
-  "join(sep) {\n" \
-  "var first = true\n" \
-  "var r = \"\"\n" \
-  "for (e in this) {\n" \
-  "if (!first) r = r + sep\n" \
-  "first = false\n" \
-  "r = r + e.toString\n" \
-  "}\n" \
-  "return r\n" \
-  "}\n" \
-  "toList {\n" \
-  "var r = List.new()\n" \
-  "for (e in this) r.add(e)\n" \
-  "return r\n" \
-  "}\n" \
-  "}\n"
-
-#define MW_EXT_WREN_CHUNK_1 \
-  "class MapSequence is Sequence {\n" \
-  "construct new(s, f) {\n" \
-  "_s = s\n" \
-  "_f = f\n" \
-  "}\n" \
-  "iterate(i) { _s.iterate(i) }\n" \
-  "iteratorValue(i) { _f.call(_s.iteratorValue(i)) }\n" \
-  "}\n" \
-  "class SkipSequence is Sequence {\n" \
-  "construct new(s, c) {\n" \
-  "_s = s\n" \
-  "_c = c\n" \
-  "}\n" \
-  "iterate(i) {\n" \
-  "if (i) return _s.iterate(i)\n" \
-  "i = _s.iterate(i)\n" \
-  "var c = _c\n" \
-  "while (c > 0 && i) {\n" \
-  "i = _s.iterate(i)\n" \
-  "c = c - 1\n" \
-  "}\n" \
-  "return i\n" \
-  "}\n" \
-  "iteratorValue(i) { _s.iteratorValue(i) }\n" \
-  "}\n" \
-  "class TakeSequence is Sequence {\n" \
-  "construct new(s, c) {\n" \
-  "_s = s\n" \
-  "_c = c\n" \
-  "}\n" \
-  "iterate(i) {\n" \
-  "if (!i) _t = 1 else _t = _t + 1\n" \
-  "return _t > _c ? null : _s.iterate(i)\n" \
-  "}\n" \
-  "iteratorValue(i) { _s.iteratorValue(i) }\n" \
-  "}\n" \
-  "class WhereSequence is Sequence {\n" \
-  "construct new(s, f) {\n" \
-  "_s = s\n" \
-  "_f = f\n" \
-  "}\n" \
-  "iterate(i) {\n" \
-  "i = _s.iterate(i)\n" \
-  "while (i) {\n" \
-  "if (_f.call(_s.iteratorValue(i))) break\n" \
-  "i = _s.iterate(i)\n" \
-  "}\n" \
-  "return i\n" \
-  "}\n" \
-  "iteratorValue(i) { _s.iteratorValue(i) }\n" \
-  "}\n"
-
-#define MW_EXT_WREN_CHUNK_2 \
-  "class StringByteSequence is Sequence {\n" \
-  "construct new(s) { _s = s }\n" \
-  "[i] { _s.byteAt_(i) }\n" \
-  "iterate(i) { _s.iterateByte_(i) }\n" \
-  "iteratorValue(i) { _s.byteAt_(i) }\n" \
-  "count { _s.byteCount_ }\n" \
-  "}\n" \
-  "class StringCodePointSequence is Sequence {\n" \
-  "construct new(s) { _s = s }\n" \
-  "[i] { _s.codePointAt_(i) }\n" \
-  "iterate(i) { _s.iterate(i) }\n" \
-  "iteratorValue(i) { _s.codePointAt_(i) }\n" \
-  "count { _s.count }\n" \
-  "}\n" \
-  "class MapEntry {\n" \
-  "construct new(k, v) {\n" \
-  "_k = k\n" \
-  "_v = v\n" \
-  "}\n" \
-  "key { _k }\n" \
-  "value { _v }\n" \
-  "toString { \"%(key):%(value)\" }\n" \
-  "}\n" \
-  "class MapKeySequence is Sequence {\n" \
-  "construct new(m) { _m = m }\n" \
-  "iterate(i) { _m.iterate(i) }\n" \
-  "iteratorValue(i) { _m.keyIteratorValue_(i) }\n" \
-  "}\n" \
-  "class MapValueSequence is Sequence {\n" \
-  "construct new(m) { _m = m }\n" \
-  "iterate(i) { _m.iterate(i) }\n" \
-  "iteratorValue(i) { _m.valueIteratorValue_(i) }\n" \
-  "}\n"
-
-#define MW_EXT_WREN_CHUNK_3 \
-  "class String is Sequence {\n" \
-  "  bytes { StringByteSequence.new(this) }\n" \
-  "  codePoints { StringCodePointSequence.new(this) }\n" \
-  "}\n" \
-  "class List is Sequence {\n" \
-  "  toString { \"[\" + join(\", \") + \"]\" }\n" \
-  "  addAll(other) {\n" \
-  "    for (element in other) add(element)\n" \
-  "    return other\n" \
-  "  }\n" \
-  "  sort() { sort {|low, high| low < high } }\n" \
-  "  sort(cmp) {\n" \
-  "    if (!(cmp is Fn)) Fiber.abort(\"Comparer must be a function.\")\n" \
-  "    quicksort_(0, count - 1, cmp)\n" \
-  "    return this\n" \
-  "  }\n" \
-  "  quicksort_(lo, hi, cmp) {\n" \
-  "    if (lo < hi) {\n" \
-  "      var p = partition_(lo, hi, cmp)\n" \
-  "      quicksort_(lo, p - 1, cmp)\n" \
-  "      quicksort_(p + 1, hi, cmp)\n" \
-  "    }\n" \
-  "  }\n" \
-  "  partition_(lo, hi, cmp) {\n" \
-  "    var p = this[hi]\n" \
-  "    var i = lo - 1\n" \
-  "    for (j in lo..(hi - 1)) {\n" \
-  "      if (cmp.call(this[j], p)) {\n" \
-  "        i = i + 1\n" \
-  "        var t = this[i]\n" \
-  "        this[i] = this[j]\n" \
-  "        this[j] = t\n" \
-  "      }\n" \
-  "    }\n" \
-  "    var t = this[i + 1]\n" \
-  "    this[i + 1] = this[hi]\n" \
-  "    this[hi] = t\n" \
-  "    return i + 1\n" \
-  "  }\n" \
-  "}\n" \
-  "class Map is Sequence {\n" \
-  "  keys { MapKeySequence.new(this) }\n" \
-  "  values { MapValueSequence.new(this) }\n" \
-  "  toString {\n" \
-  "    var first = true\n" \
-  "    var result = \"{\"\n" \
-  "    for (key in keys) {\n" \
-  "      if (!first) result = result + \", \"\n" \
-  "      first = false\n" \
-  "      result = result + \"%(key): %(this[key])\"\n" \
-  "    }\n" \
-  "    return result + \"}\"\n" \
-  "  }\n" \
-  "  iteratorValue(iter) {\n" \
-  "    return MapEntry.new(keyIteratorValue_(iter), valueIteratorValue_(iter))\n" \
-  "  }\n" \
-  "}\n" \
-  "class System {\n" \
-  "  static print() { writeString_(\"\\n\") }\n" \
-  "  static print(object) {\n" \
-  "    writeObject_(object)\n" \
-  "    writeString_(\"\\n\")\n" \
-  "    return object\n" \
-  "  }\n" \
-  "  static printAll(sequence) {\n" \
-  "    for (object in sequence) writeObject_(object)\n" \
-  "    writeString_(\"\\n\")\n" \
-  "  }\n" \
-  "  static write(object) {\n" \
-  "    writeObject_(object)\n" \
-  "    return object\n" \
-  "  }\n" \
-  "  static writeAll(sequence) {\n" \
-  "    for (object in sequence) writeObject_(object)\n" \
-  "  }\n" \
-  "  static writeObject_(obj) {\n" \
-  "    var string = obj.toString\n" \
-  "    if (string is String) {\n" \
-  "      writeString_(string)\n" \
-  "    } else {\n" \
-  "      writeString_(\"[invalid toString]\")\n" \
-  "    }\n" \
-  "  }\n" \
-  "}\n"
-
-#define MW_EXT_WREN_CHUNK_4 \
-  "class Random {\n" \
-  "  sample(list) {\n" \
-  "    if (list.count == 0) Fiber.abort(\"Not enough elements to sample.\")\n" \
-  "    return list[int(list.count)]\n" \
-  "  }\n" \
-  "  sample(list, count) {\n" \
-  "    if (count > list.count) Fiber.abort(\"Not enough elements to sample.\")\n" \
-  "    var result = []\n" \
-  "    if (count * 5 < list.count) {\n" \
-  "      var picked = {}\n" \
-  "      for (i in (list.count - count)...list.count) {\n" \
-  "        var index = int(i + 1)\n" \
-  "        if (picked.containsKey(index)) index = i\n" \
-  "        picked[index] = true\n" \
-  "        result.add(list[index])\n" \
-  "      }\n" \
-  "    } else {\n" \
-  "      for (i in 0...list.count) {\n" \
-  "        if (int(list.count - i) < count - result.count) {\n" \
-  "          result.add(list[i])\n" \
-  "        }\n" \
-  "      }\n" \
-  "    }\n" \
-  "    return result\n" \
-  "  }\n" \
-  "  shuffle(list) {\n" \
-  "    if (list.isEmpty) return\n" \
-  "    for (i in 0...(list.count - 1)) {\n" \
-  "      var from = int(i, list.count)\n" \
-  "      var temp = list[from]\n" \
-  "      list[from] = list[i]\n" \
-  "      list[i] = temp\n" \
-  "    }\n" \
-  "  }\n" \
-  "}\n"
-
-static const char *const k_wren_chunks[5] = {
-  MW_EXT_WREN_CHUNK_0,
-  MW_EXT_WREN_CHUNK_1,
-  MW_EXT_WREN_CHUNK_2,
-  MW_EXT_WREN_CHUNK_3,
-  MW_EXT_WREN_CHUNK_4
-};
-
+/* Pure-Wren core HOFs are now pre-compiled into src/core/mw_core_rom.inc (Flash XIP .mwb),
+ * eliminating ~5.7 KB of duplicate source text and enabling full Sequence/List/Map/String/
+ * System/Random HOFs even with MW_OPT_COMPILER=0 and small SRAM arenas. */
 uint32_t mw_core_ext_wren_chunk_count(void) {
-  return (uint32_t)(sizeof(k_wren_chunks) / sizeof(k_wren_chunks[0]));
+  return 0u;
 }
 
 const char *mw_core_ext_wren_chunk(uint32_t index) {
-  if (index >= mw_core_ext_wren_chunk_count()) {
-    return NULL;
-  }
-  return k_wren_chunks[index];
+  MW_UNUSED(index);
+  return NULL;
 }
 
 const char *mw_core_ext_wren_source(void) {
-  static const char k_wren_combined[] =
-      MW_EXT_WREN_CHUNK_0
-      MW_EXT_WREN_CHUNK_1
-      MW_EXT_WREN_CHUNK_2;
-  return k_wren_combined;
+  return "";
 }

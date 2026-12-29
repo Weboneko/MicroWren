@@ -464,6 +464,9 @@ static inline MwMethodEntry *mw_arr_methods(MwObjArray *a) {
 /* --- 15: MW_OBJ_RAW_BYTES (flags = BYTES / STRUCT_POD / STRUCT_ARRAY / ROM_INLINE) --- */
 typedef struct {
   MwObjHeader hdr; /* BYTES: aux24 = byte_len; STRUCT_POD: aux24 = (cid16 << 8) | words8 */
+#if MW_VALUE_BITS == 64
+  uint32_t    pad_; /* Ensures 8-byte alignment for MwReg / pointer payloads in 64-bit mode */
+#endif
   /* Followed by uint8_t data[] */
 } MwObjRawBytes;
 

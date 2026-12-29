@@ -51,7 +51,8 @@ typedef struct {
   uint32_t sym_table_off;  /* Byte offset of symbol string table */
   uint32_t sym_count;      /* Number of interned symbols (>= MW_SYM_CORE_BASE) */
   uint32_t class_count;    /* Number of solidified classes (optional) */
-  uint32_t reserved[7];    /* Zero-filled to exact 72 bytes */
+  uint32_t mod_var_count;  /* Number of module variable slots required at runtime */
+  uint32_t reserved[6];    /* Zero-filled to exact 72 bytes */
 } MwMwbHeader;
 
 MW_STATIC_ASSERT(sizeof(MwMwbHeader) == 72u, mw_mwb_header_is_72_bytes);
@@ -68,10 +69,13 @@ static inline MwValue mw_rom_resolve(MwValue v, uint8_t owner_seg) {
 /* Linear O(N) safety verifier: proves alignment, CRC32, bounds, jump targets,
  * constant indices, and Inverted-Partition [Raw | Ref] register type safety! */
 MwResult mw_mwb_verify(const void *buf, size_t len);
+MwResult mw_mwb_verify_flags(const void *buf, size_t len, uint32_t load_flags);
 
 /* Mount a verified .mwb image directly from Flash/PROT_READ memory into vm->rom_images[],
  * returning its executable ROM entry MwObjFn handle in *out_entry_fn. */
 MwResult mw_mwb_mount(MwVM *vm, const void *buf, size_t len, MwValue *out_entry_fn);
+MwResult mw_mwb_mount_flags(MwVM *vm, const void *buf, size_t len, uint32_t load_flags,
+                            MwValue *out_entry_fn);
 
 /* Emit a compiled MwObjFn tree (and its module/symbols) into a 4B-aligned .mwb buffer. */
 MwResult mw_mwb_emit(MwVM *vm, MwValue root_fn, uint8_t *out_buf, size_t out_cap,

@@ -209,6 +209,15 @@ double mw_get_slot_double(const MwVM *vm, int slot) {
 
 const char *mw_get_slot_bytes(const MwVM *vm, int slot, size_t *out_len) {
   MwValue v = api_slot_ptr(vm, slot)->val;
+#if MW_VALUE_BITS == 32 && MW_OPT_INLINE_STR
+  if (mw_is_inline_str(v)) {
+    MwVM *mvm = (MwVM *)(uintptr_t)vm;
+    uint8_t *buf = (uint8_t *)mvm->api_str_buf[(uint32_t)slot & 7u];
+    uint32_t len = mw_inline_str_unpack(v, buf);
+    if (out_len != NULL) { *out_len = (size_t)len; }
+    return (const char *)buf;
+  }
+#endif
   if (mw_is_obj(v) && mw_hdr_type(mw_as_obj(vm, v)->hdr) == MW_OBJ_STRING) {
     const MwObjString *s = (const MwObjString *)mw_as_obj(vm, v);
     if (out_len != NULL) { *out_len = (size_t)mw_str_len(s); }
@@ -279,6 +288,256 @@ bool mw_set_slot_new_map(MwVM *vm, int slot) {
   return true;
 }
 
+void *mw_set_slot_new_foreign(MwVM *vm, int slot, int class_slot, size_t size) {
+  if (vm == NULL || size > 0x00FFFFFFu) { return NULL; }
+  MwValue cls_val = api_slot_ptr(vm, class_slot)->val;
+  if (!mw_is_obj(cls_val) || mw_hdr_type(mw_as_obj(vm, cls_val)->hdr) != MW_OBJ_CLASS) {
+    return NULL;
+  }
+  uint16_t cid = mw_class_id((const MwObjClass *)mw_as_obj(vm, cls_val));
+  MwValue fval = MW_VAL_NULL;
+  if (!mw_new_foreign(vm, cid, (uint32_t)size, &fval)) {
+    return NULL;
+  }
+  api_slot_ptr(vm, slot)->val = fval;
+  return mw_foreign_data((MwObjForeign *)mw_as_ram_ptr(vm, fval));
+}
+
+void *mw_get_slot_foreign(const MwVM *vm, int slot, size_t *out_size) {
+  MwValue v = api_slot_ptr(vm, slot)->val;
+  if (!mw_is_ram_obj(v)) { return NULL; }
+  MwObj *o = mw_as_ram_ptr(vm, v);
+  if (mw_hdr_type(o->hdr) != MW_OBJ_FOREIGN) { return NULL; }
+  MwObjForeign *f = (MwObjForeign *)o;
+  if (out_size != NULL) { *out_size = (size_t)f->size; }
+  return mw_foreign_data(f);
+}
+
+int mw_get_list_count(const MwVM *vm, int slot) {
+  MwValue v = api_slot_ptr(vm, slot)->val;
+  if (!mw_is_obj(v) || mw_hdr_type(mw_as_obj(vm, v)->hdr) != MW_OBJ_LIST) { return 0; }
+  return (int)((const MwObjList *)mw_as_obj(vm, v))->count;
+}
+
+bool mw_get_list_element(MwVM *vm, int list_slot, int index, int element_slot) {
+  MwValue lv = api_slot_ptr(vm, list_slot)->val;
+  if (!mw_is_obj(lv) || mw_hdr_type(mw_as_obj(vm, lv)->hdr) != MW_OBJ_LIST) { return false; }
+  MwValue out = MW_VAL_NULL;
+  if (!mw_list_get(vm, lv, (int32_t)index, &out)) { return false; }
+  api_slot_ptr(vm, element_slot)->val = out;
+  return true;
+}
+
+bool mw_set_list_element(MwVM *vm, int list_slot, int index, int element_slot) {
+  MwValue lv = api_slot_ptr(vm, list_slot)->val;
+  MwValue ev = api_slot_ptr(vm, element_slot)->val;
+  if (!mw_is_ram_obj(lv) || mw_hdr_type(mw_as_obj(vm, lv)->hdr) != MW_OBJ_LIST) { return false; }
+  return mw_list_set(vm, lv, (int32_t)index, ev);
+}
+
+bool mw_insert_in_list(MwVM *vm, int list_slot, int index, int element_slot) {
+  MwValue lv = api_slot_ptr(vm, list_slot)->val;
+  MwValue ev = api_slot_ptr(vm, element_slot)->val;
+  if (!mw_is_ram_obj(lv) || mw_hdr_type(mw_as_obj(vm, lv)->hdr) != MW_OBJ_LIST) { return false; }
+  if (index == -1) {
+    return mw_list_add(vm, lv, ev);
+  }
+  return mw_list_insert(vm, lv, (int32_t)index, ev);
+}
+
+int mw_get_map_count(const MwVM *vm, int slot) {
+  MwValue v = api_slot_ptr(vm, slot)->val;
+  if (!mw_is_obj(v) || mw_hdr_type(mw_as_obj(vm, v)->hdr) != MW_OBJ_MAP) { return 0; }
+  return (int)((const MwObjMap *)mw_as_obj(vm, v))->count;
+}
+
+bool mw_get_map_contains_key(const MwVM *vm, int map_slot, int key_slot) {
+  MwValue mv = api_slot_ptr(vm, map_slot)->val;
+  MwValue kv = api_slot_ptr(vm, key_slot)->val;
+  if (!mw_is_obj(mv) || mw_hdr_type(mw_as_obj(vm, mv)->hdr) != MW_OBJ_MAP) { return false; }
+  bool found = false;
+  (void)mw_map_get(vm, mv, kv, NULL, &found);
+  return found;
+}
+
+bool mw_get_map_value(MwVM *vm, int map_slot, int key_slot, int value_slot) {
+  MwValue mv = api_slot_ptr(vm, map_slot)->val;
+  MwValue kv = api_slot_ptr(vm, key_slot)->val;
+  if (!mw_is_obj(mv) || mw_hdr_type(mw_as_obj(vm, mv)->hdr) != MW_OBJ_MAP) { return false; }
+  MwValue out = MW_VAL_NULL;
+  bool found = false;
+  (void)mw_map_get(vm, mv, kv, &out, &found);
+  api_slot_ptr(vm, value_slot)->val = found ? out : MW_VAL_NULL;
+  return found;
+}
+
+bool mw_set_map_value(MwVM *vm, int map_slot, int key_slot, int value_slot) {
+  MwValue mv = api_slot_ptr(vm, map_slot)->val;
+  MwValue kv = api_slot_ptr(vm, key_slot)->val;
+  MwValue vv = api_slot_ptr(vm, value_slot)->val;
+  if (!mw_is_ram_obj(mv) || mw_hdr_type(mw_as_obj(vm, mv)->hdr) != MW_OBJ_MAP) { return false; }
+  if (!mw_map_is_valid_key(vm, kv)) { return false; }
+  return mw_map_set(vm, mv, kv, vv);
+}
+
+bool mw_remove_map_value(MwVM *vm, int map_slot, int key_slot, int removed_slot) {
+  MwValue mv = api_slot_ptr(vm, map_slot)->val;
+  MwValue kv = api_slot_ptr(vm, key_slot)->val;
+  if (!mw_is_ram_obj(mv) || mw_hdr_type(mw_as_obj(vm, mv)->hdr) != MW_OBJ_MAP) { return false; }
+  MwValue out = MW_VAL_NULL;
+  bool found = false;
+  (void)mw_map_remove(vm, mv, kv, &out, &found);
+  api_slot_ptr(vm, removed_slot)->val = found ? out : MW_VAL_NULL;
+  return found;
+}
+
+static MwValue api_find_module(const MwVM *vm, const char *module) {
+  if (vm == NULL || module == NULL) {
+    return MW_VAL_NULL;
+  }
+  if (strcmp(module, "core") == 0 && mw_is_obj(vm->core_module)) {
+    return vm->core_module;
+  }
+  if (!mw_is_obj(vm->modules)) {
+    return MW_VAL_NULL;
+  }
+  size_t mlen = strlen(module);
+  const MwObjMap *map = (const MwObjMap *)mw_as_obj(vm, vm->modules);
+  if (!mw_is_obj(map->entries)) { return MW_VAL_NULL; }
+  const MwObjArray *arr = (const MwObjArray *)mw_as_obj(vm, map->entries);
+  uint32_t cap = mw_arr_cap(arr);
+  const MwMapEntry *es = (const MwMapEntry *)(arr + 1);
+  uint8_t sc[4];
+  for (uint32_t i = 0u; i < cap; i++) {
+    if (!mw_is_undefined(es[i].key) && mw_is_string(vm, es[i].key)) {
+      MwStrSlice sl = mw_str_view(vm, es[i].key, sc);
+      if (sl.len == mlen && memcmp(sl.ptr, module, mlen) == 0) {
+        return es[i].value;
+      }
+    }
+  }
+  return MW_VAL_NULL;
+}
+
+bool mw_has_module(const MwVM *vm, const char *module) {
+  return !mw_is_null(api_find_module(vm, module));
+}
+
+bool mw_has_variable(const MwVM *vm, const char *module, const char *name) {
+  MwValue mod_v = api_find_module(vm, module);
+  if (!mw_is_obj(mod_v) || name == NULL) { return false; }
+  const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mod_v);
+  if (!mw_is_obj(mo->var_names)) { return false; }
+  size_t nlen = strlen(name);
+  const MwObjArray *narr = (const MwObjArray *)mw_as_obj(vm, mo->var_names);
+  const MwValue *names = (const MwValue *)(narr + 1);
+  uint32_t lim = (mo->var_count < mw_arr_cap(narr)) ? mo->var_count : mw_arr_cap(narr);
+  uint8_t sc[4];
+  for (uint32_t i = 0u; i < lim; i++) {
+    if (mw_is_string(vm, names[i])) {
+      MwStrSlice sl = mw_str_view(vm, names[i], sc);
+      if (sl.len == nlen && memcmp(sl.ptr, name, nlen) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool mw_get_variable(MwVM *vm, const char *module, const char *name, int slot) {
+  MwValue mod_v = api_find_module(vm, module);
+  if (!mw_is_obj(mod_v) || name == NULL) { return false; }
+  const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mod_v);
+  if (!mw_is_obj(mo->var_names) || !mw_is_obj(mo->variables)) { return false; }
+  size_t nlen = strlen(name);
+  const MwObjArray *narr = (const MwObjArray *)mw_as_obj(vm, mo->var_names);
+  const MwObjArray *varr = (const MwObjArray *)mw_as_obj(vm, mo->variables);
+  const MwValue *names = (const MwValue *)(narr + 1);
+  const MwValue *vals = (const MwValue *)(varr + 1);
+  uint32_t lim = (mo->var_count < mw_arr_cap(narr)) ? mo->var_count : mw_arr_cap(narr);
+  uint8_t sc[4];
+  for (uint32_t i = 0u; i < lim; i++) {
+    if (mw_is_string(vm, names[i])) {
+      MwStrSlice sl = mw_str_view(vm, names[i], sc);
+      if (sl.len == nlen && memcmp(sl.ptr, name, nlen) == 0) {
+        api_slot_ptr(vm, slot)->val = vals[i];
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+MwHandle *mw_make_call_handle(MwVM *vm, const char *signature) {
+  if (vm == NULL || signature == NULL) { return NULL; }
+  uint16_t sym = 0u;
+  if (!mw_intern_symbol(vm, (const uint8_t *)signature, strlen(signature), &sym)) {
+    return NULL;
+  }
+  uint8_t arity = 0u;
+  for (const char *p = signature; *p != '\0'; p++) {
+    if (*p == '_') { arity++; }
+  }
+  uint32_t packed = ((uint32_t)arity << 16u) | (uint32_t)sym;
+#if MW_VALUE_BITS == 32
+  MwValue hv = mw_int31_val((int32_t)packed);
+#else
+  MwValue hv = mw_double_val((double)packed);
+#endif
+  return mw_handle_alloc(vm, hv);
+}
+
+MwResult mw_call(MwVM *vm, MwHandle *method) {
+  if (vm == NULL || method == NULL) { return MW_RESULT_RUNTIME_ERROR; }
+#if MW_VALUE_BITS == 32
+  if (!mw_is_int31(method->value)) { return MW_RESULT_RUNTIME_ERROR; }
+  uint32_t packed = (uint32_t)mw_as_int31(method->value);
+#else
+  if (!mw_is_double(method->value)) { return MW_RESULT_RUNTIME_ERROR; }
+  uint32_t packed = (uint32_t)mw_as_double(method->value);
+#endif
+  uint16_t sym = (uint16_t)(packed & 0xFFFFu);
+  uint8_t arity = (uint8_t)((packed >> 16u) & 0xFFu);
+  return mw_vm_call_symbol(vm, sym, arity);
+}
+
+void mw_abort_fiber(MwVM *vm, int slot) {
+  if (vm == NULL) { return; }
+  MwValue err = api_slot_ptr(vm, slot)->val;
+  mw_vm_exec(vm)->error = err;
+}
+
+bool mw_verify_c_struct_desc(const MwCStructDesc *desc) {
+  if (desc == NULL || desc->name == NULL || desc->byte_size == 0u ||
+      desc->align == 0u || (desc->align & (desc->align - 1u)) != 0u ||
+      (desc->byte_size % desc->align) != 0u) {
+    return false;
+  }
+  if (desc->field_count > 0u && desc->fields == NULL) {
+    return false;
+  }
+  for (uint8_t i = 0u; i < desc->field_count; i++) {
+    const MwCStructField *f = &desc->fields[i];
+    uint16_t fsz = 1u;
+    switch ((MwElemType)f->elem_type) {
+      case MW_ELEM_U8:
+      case MW_ELEM_I8:
+      case MW_ELEM_BOOL: fsz = 1u; break;
+      case MW_ELEM_U16:
+      case MW_ELEM_I16:  fsz = 2u; break;
+      case MW_ELEM_U32:
+      case MW_ELEM_I32:
+      case MW_ELEM_F32:  fsz = 4u; break;
+      case MW_ELEM_F64:  fsz = 8u; break;
+      default:           fsz = 1u; break;
+    }
+    if ((uint32_t)f->byte_offset + (uint32_t)fsz > (uint32_t)desc->byte_size) {
+      return false;
+    }
+  }
+  return true;
+}
+
 #if MW_OPT_BYTEBUFFER
 uint8_t *mw_set_slot_new_bytebuffer(MwVM *vm, int slot, size_t size) {
   MwValue v = MW_VAL_NULL;
@@ -310,6 +569,21 @@ bool mw_set_slot_bytebuffer_view(MwVM *vm, int slot, void *data, size_t size, ui
   bb->length = (uint32_t)size;
   api_slot_ptr(vm, slot)->val = mw_ram_val(off);
   return true;
+}
+
+bool mw_set_slot_c_struct_view(MwVM *vm, int slot, void *data, size_t count,
+                               const MwCStructDesc *desc, uint32_t flags) {
+  if (!mw_verify_c_struct_desc(desc)) {
+    return false;
+  }
+  if (count > 0u && (data == NULL || ((uintptr_t)data % (uintptr_t)desc->align) != 0u)) {
+    return false;
+  }
+  size_t total_bytes = count * (size_t)desc->byte_size;
+  if (count > 0u && total_bytes / count != (size_t)desc->byte_size) {
+    return false; /* Overflow guard */
+  }
+  return mw_set_slot_bytebuffer_view(vm, slot, data, total_bytes, flags);
 }
 
 uint8_t *mw_get_slot_bytebuffer(const MwVM *vm, int slot, size_t *out_size) {

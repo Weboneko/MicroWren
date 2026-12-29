@@ -62,6 +62,20 @@ static void fiber_sync_active_module(MwVM *vm) {
   const MwObjFn *fn = fiber_callee_fn(vm, cf->callee);
   if (mw_is_ram_obj(fn->module)) {
     vm->active_module = fn->module;
+  } else {
+    uint8_t seg = mw_is_rom_obj(cf->callee) ? mw_rom_seg(cf->callee) : 0u;
+    if (seg == 0u && mw_is_ram_obj(cf->callee)) {
+      const MwObj *co = mw_as_obj(vm, cf->callee);
+      if (mw_hdr_type(co->hdr) == MW_OBJ_CLOSURE && mw_is_rom_obj(((const MwObjClosure *)co)->fn)) {
+        seg = mw_rom_seg(((const MwObjClosure *)co)->fn);
+      }
+    }
+    if (seg != 0u) {
+      MwValue rm = mw_rom_mod_at(vm, seg);
+      if (mw_is_ram_obj(rm)) {
+        vm->active_module = rm;
+      }
+    }
   }
 }
 

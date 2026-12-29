@@ -39,7 +39,7 @@ bool mw_new_range(MwVM *vm, MwValue from, MwValue to, bool is_inclusive, MwValue
 
 bool mw_new_list(MwVM *vm, uint32_t initial_cap, MwValue *out);
 bool mw_list_add(MwVM *vm, MwValue list_val, MwValue item);
-bool mw_list_get(const MwVM *vm, MwValue list_val, int32_t index, MwValue *out);
+bool mw_list_get(MwVM *vm, MwValue list_val, int32_t index, MwValue *out);
 bool mw_list_set(MwVM *vm, MwValue list_val, int32_t index, MwValue item);
 bool mw_list_insert(MwVM *vm, MwValue list_val, int32_t index, MwValue item);
 bool mw_list_remove_at(MwVM *vm, MwValue list_val, int32_t index, MwValue *out_removed);
@@ -75,6 +75,7 @@ bool mw_new_upvalue(MwVM *vm, MwValue fiber_val, uint32_t slot_idx, bool is_raw,
 bool mw_new_fiber(MwVM *vm, MwValue callee, uint32_t initial_regs, uint32_t initial_frames,
                   MwValue *out);
 bool mw_new_module(MwVM *vm, MwValue name, MwValue *out);
+bool mw_new_foreign(MwVM *vm, uint16_t class_id, uint32_t data_size, MwValue *out);
 bool mw_new_bytebuf(MwVM *vm, uint32_t byte_len, MwValue *out);
 
 /* Global Method Symbol Interning */

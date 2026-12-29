@@ -879,7 +879,7 @@ MW_OP(FOR_RANGE_ITER) {
 
 MW_OP(CALL_0) {
   MW_BUDGET_CHECK();
-  {
+  if (MW_LIKELY(!vm->has_sym_remap)) {
     uint32_t cb = MW_INSN_A(insn);
     uint16_t sym = (uint16_t)MW_INSN_D(insn);
     MwValue recv = base[cb].val;
@@ -948,6 +948,9 @@ MW_OP(CALL_0) {
               nf->field_base = 0u;
               if (MW_UNLIKELY(mw_is_ram_obj(fn->module) && fn->module != vm->active_module)) {
                 vm->active_module = fn->module;
+              } else if (MW_UNLIKELY(nseg != 0u)) {
+                MwValue rm = mw_rom_mod_at(vm, nseg);
+                if (mw_is_ram_obj(rm)) { vm->active_module = rm; }
               }
               if (nseg == 0u) {
                 pc = (const uint32_t *)((const MwObjRawBytes *)(heap_base + mw_as_ram_off(fn->code)) + 1);
@@ -978,7 +981,7 @@ MW_OP(CALL_0) {
 
 MW_OP(CALL_1) {
   MW_BUDGET_CHECK();
-  {
+  if (MW_LIKELY(!vm->has_sym_remap)) {
     uint32_t cb = MW_INSN_A(insn);
     uint16_t sym = (uint16_t)MW_INSN_D(insn);
     MwValue recv = base[cb].val;
@@ -1063,6 +1066,9 @@ MW_OP(CALL_1) {
               nf->field_base = 0u;
               if (MW_UNLIKELY(mw_is_ram_obj(fn->module) && fn->module != vm->active_module)) {
                 vm->active_module = fn->module;
+              } else if (MW_UNLIKELY(nseg != 0u)) {
+                MwValue rm = mw_rom_mod_at(vm, nseg);
+                if (mw_is_ram_obj(rm)) { vm->active_module = rm; }
               }
               pc = new_code;
               kpool = new_kpool;
@@ -1161,6 +1167,14 @@ MW_OP(RETURN) {
     MwCallFrame *cf = &mw_arr_frames(farr)[--ex->frame_count];
     MwCallFrame *caller = &mw_arr_frames(farr)[ex->frame_count - 1u];
     MwReg *regs = (MwReg *)mw_raw_data((MwObjRawBytes *)(heap_base + mw_as_ram_off(ex->regs)));
+    {
+      const MwObjFn *ret_fn = mw_callee_fn(vm, cf->callee);
+      if (MW_UNLIKELY(ret_fn->num_raw_regs > 0u)) {
+        for (uint32_t zi = 0u; zi < ret_fn->num_raw_regs; zi++) {
+          regs[cf->reg_base + zi].val = MW_VAL_NULL;
+        }
+      }
+    }
     if (MW_LIKELY(cf->ret_reg != 0xFFu)) {
       regs[caller->reg_base + cf->ret_reg].val = ret_val;
     }
@@ -1183,6 +1197,10 @@ MW_OP(RETURN) {
                     : NULL;
       } else {
         uint8_t cs = mw_rom_seg(cfnv);
+        if (MW_UNLIKELY(cs != 0u)) {
+          MwValue rm = mw_rom_mod_at(vm, cs);
+          if (mw_is_ram_obj(rm)) { vm->active_module = rm; }
+        }
         const uint8_t *rbase = vm->rom_images[cs].base;
         const MwObjFn *cfn = (const MwObjFn *)(rbase + mw_rom_off(cfnv));
         pc = (const uint32_t *)((const MwObjRawBytes *)(rbase + mw_rom_off(cfn->code)) + 1) + caller->pc_off;
@@ -1192,6 +1210,10 @@ MW_OP(RETURN) {
       }
     } else {
       uint8_t cs = mw_rom_seg(ccal);
+      if (MW_UNLIKELY(cs != 0u)) {
+        MwValue rm = mw_rom_mod_at(vm, cs);
+        if (mw_is_ram_obj(rm)) { vm->active_module = rm; }
+      }
       const uint8_t *rbase = vm->rom_images[cs].base;
       const MwObjFn *cfn = (const MwObjFn *)(rbase + mw_rom_off(ccal));
       pc = (const uint32_t *)((const MwObjRawBytes *)(rbase + mw_rom_off(cfn->code)) + 1) + caller->pc_off;
@@ -1546,7 +1568,9 @@ MW_OP(GUARD_CLASS) {
   bool nullable = (d & 0x8000u) != 0u;
   MwValue v = base[MW_INSN_A(insn)].val;
   if (MW_UNLIKELY(!(nullable && mw_is_null(v)) && mw_val_class_id(vm, v) != want_cid)) {
-    MW_RETURN(mw_vm_runtime_error(vm, MW_VAL_NULL));
+    MwValue emsg = MW_VAL_NULL;
+    (void)mw_make_cstring(vm, "TypeError: Class type mismatch.", &emsg);
+    MW_RETURN(mw_vm_runtime_error(vm, emsg));
   }
   MW_NEXT();
 } MW_END_OP()

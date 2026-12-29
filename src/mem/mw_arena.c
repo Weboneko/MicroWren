@@ -145,8 +145,15 @@ MwVM *mw_arena_init_vm(void *arena, size_t arena_size, const MwConfig *config,
   /* Initialize core MwValue roots to MW_VAL_NULL (important in 64-bit NaN-boxing!) */
   vm->fiber = MW_VAL_NULL;
   vm->modules = MW_VAL_NULL;
+  vm->active_module = MW_VAL_NULL;
+  vm->core_module = MW_VAL_NULL;
   vm->method_names = MW_VAL_NULL;
   vm->class_table = MW_VAL_NULL;
+  vm->foreign_methods = MW_VAL_NULL;
+  vm->foreign_allocs = MW_VAL_NULL;
+  vm->foreign_finalizers = MW_VAL_NULL;
+  vm->rom_modules = MW_VAL_NULL;
+  vm->rom_sym_remap = MW_VAL_NULL;
 #if !MW_OPT_FIBERS
   vm->exec.regs = MW_VAL_NULL;
   vm->exec.frames = MW_VAL_NULL;
@@ -184,15 +191,32 @@ void mw_arena_destroy_vm(MwVM *vm) {
   if (vm == NULL) {
     return;
   }
-  /* Run finalizers on all live foreign objects before teardown */
-  if (vm->test_finalize_fn != NULL) {
+  /* Run per-class & test finalizers on all live foreign objects before teardown */
+  if (vm->test_finalize_fn != NULL || mw_is_ram_obj(vm->foreign_finalizers)) {
+    const uint8_t *ftbl = NULL;
+    uint32_t ftbl_cap = 0u;
+    if (mw_is_ram_obj(vm->foreign_finalizers)) {
+      const MwObjRawBytes *frb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_finalizers);
+      ftbl = mw_raw_data_const(frb);
+      ftbl_cap = mw_hdr_aux24(frb->hdr) / (uint32_t)sizeof(MwForeignFinalizerFn);
+    }
     uint32_t off = vm->heap.start;
     while (off < vm->heap.top) {
       MwObj *obj = (MwObj *)(vm->heap.base + off);
       uint32_t sz = mw_obj_size(obj);
       if (mw_hdr_type(obj->hdr) == MW_OBJ_FOREIGN) {
         MwObjForeign *f = (MwObjForeign *)obj;
-        vm->test_finalize_fn(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
+        uint16_t fcid = mw_foreign_class_id(f);
+        MwForeignFinalizerFn fin = NULL;
+        if (ftbl != NULL && fcid < ftbl_cap) {
+          memcpy(&fin, ftbl + (size_t)fcid * sizeof(MwForeignFinalizerFn),
+                 sizeof(MwForeignFinalizerFn));
+        }
+        if (fin != NULL) {
+          fin(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
+        } else if (vm->test_finalize_fn != NULL) {
+          vm->test_finalize_fn(mw_foreign_data(f), (size_t)f->size, vm->config.user_data);
+        }
       }
       off += sz;
     }

@@ -1,8 +1,9 @@
 #include "core/mw_core.h"
 #include "core/mw_core_ext.h"
 #include "core/mw_fiber.h"
-#if MW_OPT_COMPILER
-#include "compiler/mw_compiler.h"
+#include "vm/mw_mwb.h"
+#ifndef MW_SKIP_CORE_ROM_BOOT
+#include "core/mw_core_rom.inc"
 #endif
 
 /* ===========================================================================
@@ -825,41 +826,47 @@ bool mw_core_init(MwVM *vm) {
     }
   }
 
-#if MW_OPT_COMPILER
-  /* Bootstrap pure-Wren Sequence HOFs & helper classes when arena has room for compiler */
-  if (vm->heap.limit - vm->heap.top > 200u * 1024u) {
-    /* Concatenate all 4 core Wren chunks into a single core module so classes share scope */
-    uint32_t nchunks = mw_core_ext_wren_chunk_count();
-    size_t total_len = 0u;
-    for (uint32_t i = 0u; i < nchunks; i++) {
-      total_len += strlen(mw_core_ext_wren_chunk(i));
-    }
-    uint32_t soff = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + (uint32_t)total_len + 1u);
-    if (soff != 0u) {
-      MwObjRawBytes *srb = (MwObjRawBytes *)(vm->heap_base + soff);
-      srb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, (uint32_t)total_len + 1u);
-      uint8_t *dst = mw_raw_data(srb);
-      size_t pos = 0u;
-      for (uint32_t i = 0u; i < nchunks; i++) {
-        const char *ch = mw_core_ext_wren_chunk(i);
-        size_t cl = strlen(ch);
-        memcpy(dst + pos, ch, cl);
-        pos += cl;
+#ifndef MW_SKIP_CORE_ROM_BOOT
+  /* Populate var_names on a mounted ROM core module from class objects stored in variables[] */
+  if (vm->heap.limit - vm->heap.top > 12u * 1024u) {
+    vm->core_bootstrap = true;
+    if (mw_load_bytecode(vm, (const uint8_t *)k_mw_core_rom_mwb,
+                         sizeof(k_mw_core_rom_mwb), MW_LOAD_SKIP_CRC) == MW_RESULT_OK) {
+      vm->core_module = vm->active_module;
+      if (mw_is_ram_obj(vm->core_module)) {
+        MwRootScope rs = mw_roots_enter(vm);
+        MwRoot rcm = mw_root_push(&rs, vm->core_module);
+        const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mw_root_get(&rs, rcm));
+        uint32_t vc = mo->var_count;
+        uint32_t noff = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjArray) + vc * (uint32_t)sizeof(MwValue));
+        if (noff != 0u) {
+          MwObjArray *narr = (MwObjArray *)(vm->heap_base + noff);
+          narr->hdr.word = mw_hdr_make(MW_OBJ_ARRAY, MW_ARR_KIND_VAL, vc);
+          MwValue *nvals = mw_arr_vals(narr);
+          MwObjModule *mo2 = (MwObjModule *)mw_as_ram_ptr(vm, mw_root_get(&rs, rcm));
+          const MwObjArray *varr = (const MwObjArray *)mw_as_obj(vm, mo2->variables);
+          const MwValue *vvals = (const MwValue *)(varr + 1);
+          for (uint32_t i = 0u; i < vc; i++) {
+            if (mw_is_obj(vvals[i]) && mw_hdr_type(mw_as_obj(vm, vvals[i])->hdr) == MW_OBJ_CLASS) {
+              nvals[i] = ((const MwObjClass *)mw_as_obj(vm, vvals[i]))->name;
+            } else {
+              nvals[i] = MW_VAL_NULL;
+            }
+          }
+          mo2->var_names = mw_ram_val(noff);
+        }
+        mw_roots_leave(&rs);
       }
-      dst[total_len] = 0u;
-      MwRootScope rs = mw_roots_enter(vm);
-      MwRoot rsrc = mw_root_push(&rs, mw_ram_val(soff));
-      vm->core_bootstrap = true;
-      MwValue core_fn = MW_VAL_NULL;
-      const char *src_p = (const char *)mw_raw_data((MwObjRawBytes *)mw_as_ram_ptr(vm, mw_root_get(&rs, rsrc)));
-      if (mw_compile_source(vm, "<core>", src_p, total_len, &core_fn) == MW_RESULT_OK) {
-        vm->core_module = ((const MwObjFn *)mw_as_obj(vm, core_fn))->module;
-        (void)mw_vm_exec_fn(vm, core_fn, NULL);
-        vm->active_module = MW_VAL_NULL;
-      }
-      vm->core_bootstrap = false;
-      mw_roots_leave(&rs);
+      vm->active_module = MW_VAL_NULL;
     }
+#if MW_OPT_RANDOM
+    if (vm->heap.limit - vm->heap.top > 4u * 1024u) {
+      (void)mw_load_bytecode(vm, (const uint8_t *)k_mw_random_rom_mwb,
+                             sizeof(k_mw_random_rom_mwb), MW_LOAD_SKIP_CRC);
+      vm->active_module = MW_VAL_NULL;
+    }
+#endif
+    vm->core_bootstrap = false;
   }
 #endif
 

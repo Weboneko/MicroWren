@@ -20,7 +20,12 @@ void mw_vm_set_runtime_tables(MwVM *vm, const MwPrimitiveFn *prims, uint32_t pri
 }
 
 static inline float mw_fma_f32_helper(float a, float b, float c) {
-#if defined(FP_FAST_FMAF) || defined(__ARM_FEATURE_FMA) || defined(__FMA__)
+#if defined(__XTENSA__)
+  /* Xtensa LX6/LX7 FPU: `(a * b) + c` contracts to single-cycle MADD.S without newlib fmaf() trap */
+  return (a * b) + c;
+#elif defined(FP_FAST_FMAF) || defined(__ARM_FEATURE_FMA) || \
+      (defined(__riscv_flen) && (__riscv_flen >= 32)) || defined(__FMA__)
+  /* Hardware VFMA.F32 (ARM VFPv4/v5/ARM64), fmadd.s (RV32IMFC/RV64FD), or x86 FMA */
   return fmaf(a, b, c);
 #else
   return (a * b) + c;
@@ -58,6 +63,21 @@ static inline uint8_t mw_callee_seg(const MwVM *vm, MwValue callee) {
     }
   }
   return 0u;
+}
+
+static inline uint16_t mw_remap_sym(const MwVM *vm, uint8_t seg, uint16_t sym_id) {
+  if (MW_UNLIKELY(vm->has_sym_remap && seg != 0u && sym_id >= MW_SYM_CORE_BASE)) {
+    MwValue rv = mw_rom_remap_at(vm, seg);
+    if (mw_is_ram_obj(rv)) {
+      const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, rv);
+      uint32_t idx = (uint32_t)sym_id - MW_SYM_CORE_BASE;
+      uint32_t cnt = mw_hdr_aux24(rb->hdr) >> 1u;
+      if (idx < cnt) {
+        return ((const uint16_t *)mw_raw_data_const(rb))[idx];
+      }
+    }
+  }
+  return sym_id;
 }
 
 static inline MwValue mw_resolve_kval(const MwVM *vm, MwValue kv, uint8_t seg) {
@@ -108,6 +128,11 @@ static void mw_load_active_frame(MwVM *vm, const uint32_t **out_pc, MwReg **out_
   const MwObjFn *fn = mw_callee_fn(vm, cf->callee);
   if (mw_is_ram_obj(fn->module)) {
     vm->active_module = fn->module;
+  } else if (seg != 0u) {
+    MwValue rm = mw_rom_mod_at(vm, seg);
+    if (mw_is_ram_obj(rm)) {
+      vm->active_module = rm;
+    }
   }
   *out_pc = mw_fn_code_ptr_seg(vm, fn, seg) + cf->pc_off;
   *out_base = mw_exec_regs_ptr(vm, ex) + cf->reg_base;
@@ -197,11 +222,105 @@ uint32_t mw_vm_get_budget_remaining(const MwVM *vm) {
   return (vm->budget > 0) ? (uint32_t)vm->budget : 0u;
 }
 
+#if MW_OPT_DEBUG_NAMES
+static int mw_decode_debug_line(const MwVM *vm, const MwObjFn *fn, uint8_t seg, uint32_t pc_off) {
+  if (mw_is_null(fn->debug_lines)) {
+    return -1;
+  }
+  MwValue lv = mw_rom_resolve(fn->debug_lines, seg);
+  if (!mw_is_obj(lv)) {
+    return -1;
+  }
+  const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, lv);
+  if (mw_hdr_type(rb->hdr) != MW_OBJ_RAW_BYTES) {
+    return -1;
+  }
+  uint32_t nbytes = mw_hdr_aux24(rb->hdr);
+  const uint8_t *p = mw_raw_data_const(rb);
+  uint32_t target = (pc_off > 0u) ? (pc_off - 1u) : 0u;
+  uint32_t acc = 0u;
+  int last_line = 1;
+  for (uint32_t i = 0u; i + 4u <= nbytes; i += 4u) {
+    uint32_t cnt = (uint32_t)mw_read_u16_le(p + i);
+    int ln = (int)mw_read_u16_le(p + i + 2u);
+    last_line = ln;
+    acc += cnt;
+    if (target < acc) {
+      return ln;
+    }
+  }
+  return last_line;
+}
+#endif
+
+static void mw_report_runtime_error(MwVM *vm, MwValue err_val) {
+  if (vm->config.error_fn == NULL) {
+    return;
+  }
+  char msg_buf[192];
+  const char *msg = "Runtime error.";
+  if (mw_is_string(vm, err_val)) {
+    uint8_t sc[4];
+    MwStrSlice sl = mw_str_view(vm, err_val, sc);
+    size_t n = (sl.len < sizeof(msg_buf) - 1u) ? (size_t)sl.len : (sizeof(msg_buf) - 1u);
+    memcpy(msg_buf, sl.ptr, n);
+    msg_buf[n] = '\0';
+    msg = msg_buf;
+  }
+  vm->config.error_fn(vm, MW_ERROR_RUNTIME, NULL, -1, msg);
+
+#if MW_OPT_DEBUG_NAMES
+  MwExecState *ex = mw_vm_exec(vm);
+  if (ex->frame_count > 0u && mw_is_ram_obj(ex->frames)) {
+    const MwObjArray *farr = (const MwObjArray *)mw_as_obj(vm, ex->frames);
+    const MwCallFrame *frames = (const MwCallFrame *)(farr + 1);
+    for (uint32_t idx = ex->frame_count; idx > 0u; idx--) {
+      const MwCallFrame *cf = &frames[idx - 1u];
+      uint8_t seg = mw_callee_seg(vm, cf->callee);
+      const MwObjFn *fn = mw_callee_fn(vm, cf->callee);
+      int line = mw_decode_debug_line(vm, fn, seg, cf->pc_off);
+
+      char mod_buf[96];
+      const char *mod_name = "main";
+      MwValue mod_v = mw_is_obj(fn->module) ? fn->module : mw_rom_mod_at(vm, seg);
+      if (mw_is_obj(mod_v)) {
+        const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mod_v);
+        if (mw_is_string(vm, mo->name)) {
+          uint8_t sc[4];
+          MwStrSlice sl = mw_str_view(vm, mo->name, sc);
+          size_t n = (sl.len < sizeof(mod_buf) - 1u) ? (size_t)sl.len : (sizeof(mod_buf) - 1u);
+          memcpy(mod_buf, sl.ptr, n);
+          mod_buf[n] = '\0';
+          mod_name = mod_buf;
+        }
+      }
+
+      char fn_buf[96];
+      const char *fn_name = "(script)";
+      MwValue dnv = mw_rom_resolve(fn->debug_name, seg);
+      if (mw_is_string(vm, dnv)) {
+        uint8_t sc[4];
+        MwStrSlice sl = mw_str_view(vm, dnv, sc);
+        size_t n = (sl.len < sizeof(fn_buf) - 1u) ? (size_t)sl.len : (sizeof(fn_buf) - 1u);
+        memcpy(fn_buf, sl.ptr, n);
+        fn_buf[n] = '\0';
+        fn_name = fn_buf;
+      }
+
+      vm->config.error_fn(vm, MW_ERROR_STACK_TRACE, mod_name, line, fn_name);
+    }
+  }
+#endif
+}
+
 MwResult mw_vm_runtime_error(MwVM *vm, MwValue err_val) {
   MwExecState *ex = mw_vm_exec(vm);
   if (vm->heap.oom_flag || err_val == MW_ROM_STR_OOM) {
     ex->error = MW_ROM_STR_OOM;
     vm->heap.oom_flag = false;
+    if (vm->config.error_fn != NULL) {
+      vm->config.error_fn(vm, MW_ERROR_OUT_OF_MEMORY, NULL, -1, "Out of memory.");
+    }
     return MW_RESULT_OUT_OF_MEMORY;
   }
   if (!mw_is_null(err_val)) {
@@ -217,6 +336,7 @@ MwResult mw_vm_runtime_error(MwVM *vm, MwValue err_val) {
     return MW_RESULT_OK; /* Caught by fiber.try()! */
   }
 #endif
+  mw_report_runtime_error(vm, mw_vm_exec(vm)->error);
   return MW_RESULT_RUNTIME_ERROR;
 }
 
@@ -280,6 +400,155 @@ bool mw_vm_prepare_call(MwVM *vm, MwValue callee, uint32_t initial_regs, uint32_
   }
   mw_roots_leave(&rs);
   return true;
+}
+
+static bool mw_mlc_lookup(MwVM *vm, uint16_t class_id, uint16_t sym_id, MwMethodEntry *out);
+static uint8_t mw_class_field_base(const MwVM *vm, uint16_t class_id);
+static MwForeignMethodFn mw_get_foreign_allocator(const MwVM *vm, uint16_t cid);
+static MwResult mw_invoke_foreign_fn(MwVM *vm, MwForeignMethodFn fn, uint32_t abs_base,
+                                     uint8_t arity);
+
+MwResult mw_vm_call_symbol(MwVM *vm, uint16_t sym_id, uint8_t arity) {
+  MwExecState *ex = mw_vm_exec(vm);
+  uint32_t ab = (uint32_t)ex->api_slot_base;
+  if (!mw_is_ram_obj(ex->regs)) {
+    return MW_RESULT_RUNTIME_ERROR;
+  }
+  MwValue recv = mw_exec_regs_ptr(vm, ex)[ab].val;
+  uint16_t cid = mw_val_class_id(vm, recv);
+  uint16_t inst_cid = cid;
+
+  MwMethodEntry m;
+  bool found = false;
+  if (mw_is_obj(recv) && mw_hdr_type(mw_as_obj(vm, recv)->hdr) == MW_OBJ_CLASS) {
+    const MwObjClass *cls = (const MwObjClass *)mw_as_obj(vm, recv);
+    if (mw_is_obj(cls->metaclass)) {
+      uint16_t meta_cid = mw_class_id((const MwObjClass *)mw_as_obj(vm, cls->metaclass));
+      found = mw_mlc_lookup(vm, meta_cid, sym_id, &m);
+    }
+    if (!found) { found = mw_mlc_lookup(vm, cid, sym_id, &m); }
+    if (!found && cid != MW_CLS_CLASS) { found = mw_mlc_lookup(vm, MW_CLS_CLASS, sym_id, &m); }
+  } else {
+    found = mw_mlc_lookup(vm, cid, sym_id, &m);
+  }
+  if (!found) {
+    MwValue emsg = MW_VAL_NULL;
+    (void)mw_make_cstring(vm, "Method not found in mw_call().", &emsg);
+    return mw_vm_runtime_error(vm, emsg);
+  }
+
+  if (m.type == MW_METHOD_PRIMITIVE) {
+    if (m.payload >= vm->prim_count || vm->prim_table == NULL) {
+      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    }
+    const MwPrimitiveFn *prims = (const MwPrimitiveFn *)vm->prim_table;
+    if (!prims[m.payload](vm, ab, arity)) {
+      MwValue err = vm->heap.oom_flag ? MW_ROM_STR_OOM : mw_vm_exec(vm)->error;
+      return mw_vm_runtime_error(vm, err);
+    }
+    return MW_RESULT_OK;
+  }
+  if (m.type == MW_METHOD_FOREIGN) {
+    if (!mw_is_ram_obj(vm->foreign_methods) || m.payload >= vm->foreign_method_count) {
+      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    }
+    const MwObjRawBytes *fmb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+    MwForeignMethodFn ffn = NULL;
+    memcpy(&ffn, mw_raw_data_const(fmb) + (size_t)m.payload * sizeof(MwForeignMethodFn),
+           sizeof(MwForeignMethodFn));
+    return (ffn != NULL) ? mw_invoke_foreign_fn(vm, ffn, ab, arity)
+                         : mw_vm_runtime_error(vm, MW_VAL_NULL);
+  }
+
+  MwValue callee = MW_VAL_NULL;
+  uint16_t owner = inst_cid;
+  uint16_t entry_pc = 0u;
+  MwRootScope rs = mw_roots_enter(vm);
+
+  if (m.type == MW_METHOD_FN_CALL) {
+    callee = recv;
+    const MwObjFn *fn = mw_callee_fn(vm, callee);
+    if (arity < fn->arity) {
+      mw_roots_leave(&rs);
+      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    }
+    if (mw_hdr_type(mw_as_obj(vm, callee)->hdr) == MW_OBJ_CLOSURE) {
+      owner = mw_closure_owner_class_id((const MwObjClosure *)mw_as_obj(vm, callee));
+    }
+    entry_pc = fn->entry_unchecked;
+  } else if (m.type == MW_METHOD_CTOR_RAM || m.type == MW_METHOD_CTOR_ROM) {
+    callee = (m.type == MW_METHOD_CTOR_ROM) ? (MwValue)m.payload : mw_ram_val(m.payload);
+    MwRoot rcal_tmp = mw_root_push(&rs, callee);
+    MwForeignMethodFn falloc = mw_get_foreign_allocator(vm, inst_cid);
+    if (falloc != NULL) {
+      MwResult ar = mw_invoke_foreign_fn(vm, falloc, ab, arity);
+      if (ar != MW_RESULT_OK) {
+        mw_roots_leave(&rs);
+        return ar;
+      }
+    } else {
+      MwValue inst = MW_VAL_NULL;
+      if (!mw_new_instance(vm, inst_cid, &inst)) {
+        mw_roots_leave(&rs);
+        return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+      }
+      mw_exec_regs_ptr(vm, mw_vm_exec(vm))[ab].val = inst;
+    }
+    callee = mw_root_get(&rs, rcal_tmp);
+  } else if (m.type == MW_METHOD_BLOCK_RAM || m.type == MW_METHOD_BLOCK_ROM) {
+    callee = (m.type == MW_METHOD_BLOCK_ROM) ? (MwValue)m.payload : mw_ram_val(m.payload);
+    if (mw_is_obj(callee) && mw_hdr_type(mw_as_obj(vm, callee)->hdr) == MW_OBJ_CLOSURE) {
+      owner = mw_closure_owner_class_id((const MwObjClosure *)mw_as_obj(vm, callee));
+    }
+  } else {
+    mw_roots_leave(&rs);
+    return mw_vm_runtime_error(vm, MW_VAL_NULL);
+  }
+
+  MwRoot rcal = mw_root_push(&rs, callee);
+  const MwObjFn *fn = mw_callee_fn(vm, callee);
+  uint8_t num_raw = fn->num_raw_regs;
+  uint8_t max_r = fn->max_regs;
+  uint8_t fbase = mw_class_field_base(vm, owner);
+
+  ex = mw_vm_exec(vm);
+  if (!mw_ensure_frames(vm, (uint32_t)ex->frame_count + 1u) ||
+      !mw_ensure_regs(vm, ab + (uint32_t)max_r + 16u)) {
+    mw_roots_leave(&rs);
+    return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+  }
+
+  ex = mw_vm_exec(vm);
+  MwObjArray *farr = (MwObjArray *)mw_as_ram_ptr(vm, ex->frames);
+  uint16_t saved_fc = ex->frame_count;
+  MwCallFrame *nf = &mw_arr_frames(farr)[ex->frame_count++];
+  nf->callee = mw_root_get(&rs, rcal);
+  nf->pc_off = entry_pc;
+  nf->reg_base = (uint16_t)ab;
+  nf->owner_class_id = owner;
+  nf->ret_reg = 0u;
+  nf->field_base = fbase;
+
+  MwReg *regs = mw_exec_regs_ptr(vm, ex) + ab;
+  if (entry_pc == 0u && num_raw > 0u && num_raw < max_r) {
+    uint32_t n_in = (uint32_t)arity + 1u;
+    if ((uint32_t)num_raw + n_in > max_r) { n_in = (uint32_t)max_r - num_raw; }
+    memmove(&regs[num_raw], &regs[0], n_in * sizeof(MwReg));
+    memset(&regs[0], 0, (size_t)num_raw * sizeof(MwReg));
+  }
+  uint32_t arg_end = (num_raw == max_r) ? (uint32_t)max_r : ((uint32_t)num_raw + arity + 1u);
+  for (uint32_t i = arg_end; i < max_r; i++) {
+    regs[i].val = MW_VAL_NULL;
+  }
+  mw_roots_leave(&rs);
+
+  MwResult res = mw_vm_run(vm);
+  if (res == MW_RESULT_OK && saved_fc == 0u && ab != 0u) {
+    ex = mw_vm_exec(vm);
+    MwReg *rall = mw_exec_regs_ptr(vm, ex);
+    rall[ab] = rall[0];
+  }
+  return res;
 }
 
 MwResult mw_vm_exec_fn(MwVM *vm, MwValue callee, MwReg *out_result) {
@@ -475,6 +744,24 @@ static MW_NOINLINE MwResult mw_slow_binop(MwVM *vm, uint32_t dst, uint32_t rb, u
       mw_exec_regs_ptr(vm, ex)[cf->reg_base + dst].val =
           mw_exec_regs_ptr(vm, ex)[abs_scratch].val;
       mw_roots_leave(&rs);
+      return MW_RESULT_OK;
+    }
+    if (m.type == MW_METHOD_FOREIGN) {
+      mw_roots_leave(&rs);
+      if (!mw_is_ram_obj(vm->foreign_methods) || m.payload >= vm->foreign_method_count) {
+        return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      }
+      const MwObjRawBytes *fmb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+      MwForeignMethodFn ffn = NULL;
+      memcpy(&ffn, mw_raw_data_const(fmb) + (size_t)m.payload * sizeof(MwForeignMethodFn),
+             sizeof(MwForeignMethodFn));
+      if (ffn == NULL) { return mw_vm_runtime_error(vm, MW_VAL_NULL); }
+      MwResult fr = mw_invoke_foreign_fn(vm, ffn, abs_scratch, m.arity);
+      if (fr != MW_RESULT_OK) { return fr; }
+      ex = mw_vm_exec(vm);
+      cf = mw_cur_frame(vm);
+      mw_exec_regs_ptr(vm, ex)[cf->reg_base + dst].val =
+          mw_exec_regs_ptr(vm, ex)[abs_scratch].val;
       return MW_RESULT_OK;
     }
     if (m.type == MW_METHOD_BLOCK_RAM || m.type == MW_METHOD_BLOCK_ROM) {
@@ -811,15 +1098,24 @@ static MW_NOINLINE MwResult mw_push_or_tail_frame(MwVM *vm, uint32_t call_base, 
     }
     ex = mw_vm_exec(vm);
     cur = mw_cur_frame(vm);
-    MwReg *regs = mw_exec_regs_ptr(vm, ex);
+    MwReg *regs = mw_exec_regs_ptr(vm, ex) + cur_base;
     uint32_t copy_cnt = (arity + 1u > num_raw) ? (arity + 1u) : num_raw;
     if (call_base != 0u && copy_cnt > 0u) {
-      memmove(&regs[cur_base], &regs[cur_base + call_base], copy_cnt * sizeof(MwReg));
+      memmove(&regs[0], &regs[call_base], copy_cnt * sizeof(MwReg));
     }
-    /* Zero uninitialized ref locals in [num_raw + arity + 1 .. max_r) */
-    uint32_t zstart = (num_raw > copy_cnt) ? num_raw : copy_cnt;
+    /* Shift incoming tagged args [recv, arg1..argN] up to [num_raw..] on dynamic entry! */
+    if (entry_pc == 0u && num_raw > 0u && num_raw < max_r) {
+      uint32_t n_in = arity + 1u;
+      if (num_raw + n_in > max_r) {
+        n_in = max_r - num_raw;
+      }
+      memmove(&regs[num_raw], &regs[0], n_in * sizeof(MwReg));
+      memset(&regs[0], 0, num_raw * sizeof(MwReg));
+    }
+    /* Zero uninitialized ref locals in [arg_end .. max_r) */
+    uint32_t zstart = (num_raw == max_r) ? max_r : (num_raw + arity + 1u);
     for (uint32_t i = zstart; i < max_r; i++) {
-      regs[cur_base + i].val = MW_VAL_NULL;
+      regs[i].val = MW_VAL_NULL;
     }
     cur->callee = mw_root_get(&rs, rcal);
     cur->pc_off = entry_pc;
@@ -870,10 +1166,132 @@ static MW_NOINLINE MwResult mw_push_or_tail_frame(MwVM *vm, uint32_t call_base, 
   return MW_RESULT_OK;
 }
 
+static bool mw_register_foreign_method(MwVM *vm, MwForeignMethodFn fn, uint32_t *out_idx) {
+  uint32_t cnt = vm->foreign_method_count;
+  uint32_t cap = 0u;
+  if (mw_is_ram_obj(vm->foreign_methods)) {
+    const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+    cap = mw_hdr_aux24(rb->hdr) / (uint32_t)sizeof(MwForeignMethodFn);
+  }
+  if (cnt >= cap) {
+    uint32_t new_cap = (cap < 8u) ? 8u : (cap * 2u);
+    uint32_t nbytes = new_cap * (uint32_t)sizeof(MwForeignMethodFn);
+    uint32_t off = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + nbytes);
+    if (off == 0u) {
+      return false;
+    }
+    MwObjRawBytes *nrb = (MwObjRawBytes *)(vm->heap_base + off);
+    nrb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, nbytes);
+    memset(mw_raw_data(nrb), 0, nbytes);
+    if (cnt > 0u && mw_is_ram_obj(vm->foreign_methods)) {
+      const MwObjRawBytes *orb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+      memcpy(mw_raw_data(nrb), mw_raw_data_const(orb), (size_t)cnt * sizeof(MwForeignMethodFn));
+    }
+    vm->foreign_methods = mw_ram_val(off);
+  }
+  MwObjRawBytes *rb = (MwObjRawBytes *)mw_as_ram_ptr(vm, vm->foreign_methods);
+  memcpy(mw_raw_data(rb) + (size_t)cnt * sizeof(MwForeignMethodFn), &fn, sizeof(MwForeignMethodFn));
+  vm->foreign_method_count = cnt + 1u;
+  *out_idx = cnt;
+  return true;
+}
+
+static bool mw_set_foreign_class_hooks(MwVM *vm, uint16_t cid, MwForeignClassMethods fcm) {
+  if (fcm.allocate != NULL) {
+    uint32_t cap = 0u;
+    if (mw_is_ram_obj(vm->foreign_allocs)) {
+      const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_allocs);
+      cap = mw_hdr_aux24(rb->hdr) / (uint32_t)sizeof(MwForeignMethodFn);
+    }
+    if ((uint32_t)cid >= cap) {
+      uint32_t new_cap = (cap < 32u) ? 32u : (cap * 2u);
+      while (new_cap <= (uint32_t)cid) { new_cap *= 2u; }
+      uint32_t nbytes = new_cap * (uint32_t)sizeof(MwForeignMethodFn);
+      uint32_t off = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + nbytes);
+      if (off == 0u) { return false; }
+      MwObjRawBytes *nrb = (MwObjRawBytes *)(vm->heap_base + off);
+      nrb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, nbytes);
+      memset(mw_raw_data(nrb), 0, nbytes);
+      if (cap > 0u && mw_is_ram_obj(vm->foreign_allocs)) {
+        const MwObjRawBytes *orb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_allocs);
+        memcpy(mw_raw_data(nrb), mw_raw_data_const(orb), (size_t)cap * sizeof(MwForeignMethodFn));
+      }
+      vm->foreign_allocs = mw_ram_val(off);
+    }
+    MwObjRawBytes *rb = (MwObjRawBytes *)mw_as_ram_ptr(vm, vm->foreign_allocs);
+    memcpy(mw_raw_data(rb) + (size_t)cid * sizeof(MwForeignMethodFn),
+           &fcm.allocate, sizeof(MwForeignMethodFn));
+  }
+  if (fcm.finalize != NULL) {
+    uint32_t cap = 0u;
+    if (mw_is_ram_obj(vm->foreign_finalizers)) {
+      const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_finalizers);
+      cap = mw_hdr_aux24(rb->hdr) / (uint32_t)sizeof(MwForeignFinalizerFn);
+    }
+    if ((uint32_t)cid >= cap) {
+      uint32_t new_cap = (cap < 32u) ? 32u : (cap * 2u);
+      while (new_cap <= (uint32_t)cid) { new_cap *= 2u; }
+      uint32_t nbytes = new_cap * (uint32_t)sizeof(MwForeignFinalizerFn);
+      uint32_t off = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + nbytes);
+      if (off == 0u) { return false; }
+      MwObjRawBytes *nrb = (MwObjRawBytes *)(vm->heap_base + off);
+      nrb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, nbytes);
+      memset(mw_raw_data(nrb), 0, nbytes);
+      if (cap > 0u && mw_is_ram_obj(vm->foreign_finalizers)) {
+        const MwObjRawBytes *orb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_finalizers);
+        memcpy(mw_raw_data(nrb), mw_raw_data_const(orb),
+               (size_t)cap * sizeof(MwForeignFinalizerFn));
+      }
+      vm->foreign_finalizers = mw_ram_val(off);
+    }
+    MwObjRawBytes *rb = (MwObjRawBytes *)mw_as_ram_ptr(vm, vm->foreign_finalizers);
+    memcpy(mw_raw_data(rb) + (size_t)cid * sizeof(MwForeignFinalizerFn),
+           &fcm.finalize, sizeof(MwForeignFinalizerFn));
+  }
+  return true;
+}
+
+static MwForeignMethodFn mw_get_foreign_allocator(const MwVM *vm, uint16_t cid) {
+  if (!mw_is_ram_obj(vm->foreign_allocs)) {
+    return NULL;
+  }
+  const MwObjRawBytes *rb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_allocs);
+  uint32_t cap = mw_hdr_aux24(rb->hdr) / (uint32_t)sizeof(MwForeignMethodFn);
+  if ((uint32_t)cid >= cap) {
+    return NULL;
+  }
+  MwForeignMethodFn fn = NULL;
+  memcpy(&fn, mw_raw_data_const(rb) + (size_t)cid * sizeof(MwForeignMethodFn),
+         sizeof(MwForeignMethodFn));
+  return fn;
+}
+
+static MwResult mw_invoke_foreign_fn(MwVM *vm, MwForeignMethodFn fn, uint32_t abs_base,
+                                     uint8_t arity) {
+  MwExecState *ex = mw_vm_exec(vm);
+  uint16_t saved_slot_base = ex->api_slot_base;
+  uint32_t saved_reg_top = ex->reg_top;
+  ex->api_slot_base = (uint16_t)abs_base;
+  if (abs_base + (uint32_t)arity + 1u > ex->reg_top) {
+    ex->reg_top = abs_base + (uint32_t)arity + 1u;
+  }
+  ex->error = MW_VAL_NULL;
+  fn(vm);
+  ex = mw_vm_exec(vm);
+  ex->api_slot_base = saved_slot_base;
+  ex->reg_top = saved_reg_top;
+  if (vm->heap.oom_flag || !mw_is_null(ex->error)) {
+    MwValue err = vm->heap.oom_flag ? MW_ROM_STR_OOM : ex->error;
+    return mw_vm_runtime_error(vm, err);
+  }
+  return MW_RESULT_OK;
+}
+
 static MW_NOINLINE MwResult mw_slow_call_method(MwVM *vm, uint32_t call_base, uint8_t arity,
                                                 uint16_t sym_id, bool is_ctor, bool is_tail) {
   MwExecState *ex = mw_vm_exec(vm);
   MwCallFrame *cur = mw_cur_frame(vm);
+  sym_id = mw_remap_sym(vm, mw_callee_seg(vm, cur->callee), sym_id);
   MwReg *base = mw_exec_regs_ptr(vm, ex) + cur->reg_base;
   MwValue recv = base[call_base].val;
   uint16_t cid = mw_val_class_id(vm, recv);
@@ -932,7 +1350,16 @@ static MW_NOINLINE MwResult mw_slow_call_method(MwVM *vm, uint32_t call_base, ui
     pos += 21u;
     const char *sname = "?";
     size_t slen = 1u;
-    if (sym_id >= MW_SYM_CORE_BASE && mw_is_obj(vm->method_names)) {
+    static const char *const k_err_core_sigs[30] = {
+      "+(_)", "-(_)", "*(_)", "/(_)", "%(_)", "-", "==(_)", "!=(_)", "<(_)", "<=(_)",
+      ">(_)", ">=(_)", "!", "&(_)", "|(_)", "^(_)", "~", "<<(_)", ">>(_)", "[_]",
+      "[_]=(_)", "iterate(_)", "iteratorValue(_)", "toString", "add(_)", "count",
+      "..(_)", "...(_)", "is(_)", "print(_)"
+    };
+    if (sym_id < 30u) {
+      sname = k_err_core_sigs[sym_id];
+      slen = strlen(sname);
+    } else if (sym_id >= MW_SYM_CORE_BASE && mw_is_obj(vm->method_names)) {
       uint32_t dyn_idx = (uint32_t)sym_id - MW_SYM_CORE_BASE;
       if (dyn_idx < vm->method_count) {
         const MwObjArray *marr = (const MwObjArray *)mw_as_obj(vm, vm->method_names);
@@ -984,22 +1411,48 @@ static MW_NOINLINE MwResult mw_slow_call_method(MwVM *vm, uint32_t call_base, ui
     return MW_RESULT_OK;
   }
 
+  if (m.type == MW_METHOD_FOREIGN) {
+    if (!mw_is_ram_obj(vm->foreign_methods) || m.payload >= vm->foreign_method_count) {
+      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    }
+    const MwObjRawBytes *fmb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+    MwForeignMethodFn ffn = NULL;
+    memcpy(&ffn, mw_raw_data_const(fmb) + (size_t)m.payload * sizeof(MwForeignMethodFn),
+           sizeof(MwForeignMethodFn));
+    if (ffn == NULL) {
+      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    }
+    uint8_t eff_arity = (arity != 0u) ? arity : m.arity;
+    return mw_invoke_foreign_fn(vm, ffn, (uint32_t)cur->reg_base + call_base, eff_arity);
+  }
+
   if (is_ctor || m.type == MW_METHOD_CTOR_RAM || m.type == MW_METHOD_CTOR_ROM) {
-    /* Constructor Fusion: allocate instance inline and jump directly into init fn! */
+    /* Constructor Fusion: allocate instance (or invoke foreign allocator!) & jump into init fn! */
     MwValue callee = (m.type == MW_METHOD_CTOR_ROM || m.type == MW_METHOD_BLOCK_ROM)
                          ? (MwValue)m.payload
                          : mw_ram_val(m.payload);
     MwRootScope rs = mw_roots_enter(vm);
     MwRoot rcal = mw_root_push(&rs, callee);
-    MwValue inst = MW_VAL_NULL;
-    if (!mw_new_instance(vm, inst_cid, &inst)) {
-      mw_roots_leave(&rs);
-      return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+
+    MwForeignMethodFn falloc = mw_get_foreign_allocator(vm, inst_cid);
+    if (falloc != NULL) {
+      uint8_t eff_arity = (arity != 0u) ? arity : m.arity;
+      MwResult ar = mw_invoke_foreign_fn(vm, falloc, (uint32_t)cur->reg_base + call_base, eff_arity);
+      if (ar != MW_RESULT_OK) {
+        mw_roots_leave(&rs);
+        return ar;
+      }
+    } else {
+      MwValue inst = MW_VAL_NULL;
+      if (!mw_new_instance(vm, inst_cid, &inst)) {
+        mw_roots_leave(&rs);
+        return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+      }
+      /* Re-dereference base & place new instance into receiver slot R[call_base]! */
+      ex = mw_vm_exec(vm);
+      cur = mw_cur_frame(vm);
+      mw_exec_regs_ptr(vm, ex)[cur->reg_base + call_base].val = inst;
     }
-    /* Re-dereference base & place new instance into receiver slot R[call_base]! */
-    ex = mw_vm_exec(vm);
-    cur = mw_cur_frame(vm);
-    mw_exec_regs_ptr(vm, ex)[cur->reg_base + call_base].val = inst;
     MwResult r = mw_push_or_tail_frame(vm, call_base, call_base, mw_root_get(&rs, rcal), inst_cid,
                                        0u, is_tail);
     mw_roots_leave(&rs);
@@ -1021,6 +1474,7 @@ static MW_NOINLINE MwResult mw_slow_call_method(MwVM *vm, uint32_t call_base, ui
 static MW_NOINLINE MwResult mw_slow_call_super(MwVM *vm, uint32_t call_base, uint16_t sym_id) {
   MwExecState *ex = mw_vm_exec(vm);
   MwCallFrame *cur = mw_cur_frame(vm);
+  sym_id = mw_remap_sym(vm, mw_callee_seg(vm, cur->callee), sym_id);
   if (!mw_is_obj(vm->class_table)) {
     return mw_vm_runtime_error(vm, MW_VAL_NULL);
   }
@@ -1193,6 +1647,7 @@ static MW_NOINLINE MwResult mw_slow_return(MwVM *vm, MwValue ret_val, bool is_st
   MwCallFrame *cf = &mw_arr_frames(farr)[ex->frame_count - 1u];
   uint32_t cur_base = cf->reg_base;
   uint8_t ret_reg = cf->ret_reg;
+  uint8_t pop_raw = mw_callee_fn(vm, cf->callee)->num_raw_regs;
 
   if (mw_is_ram_obj(ex->open_upvalues)) {
     mw_slow_close_upvalues(vm, cur_base);
@@ -1214,12 +1669,23 @@ static MW_NOINLINE MwResult mw_slow_return(MwVM *vm, MwValue ret_val, bool is_st
     return MW_RESULT_OK;
   }
 
-  if (ret_reg != 0xFFu) {
-    MwCallFrame *caller = &mw_arr_frames(farr)[ex->frame_count - 1u];
-    if (is_struct) {
+  if (is_struct) {
+    if (ret_reg != 0xFFu) {
+      MwCallFrame *caller = &mw_arr_frames(farr)[ex->frame_count - 1u];
       memmove(&regs[caller->reg_base + ret_reg], &regs[cur_base + src_reg],
               (size_t)n_slots * sizeof(MwReg));
-    } else {
+    }
+    /* Scrub callee's raw slots that may overlap caller's GC-traced ref partition */
+    for (uint32_t zi = 0u; zi < pop_raw; zi++) {
+      regs[cur_base + zi].val = MW_VAL_NULL;
+    }
+  } else {
+    /* Scrub callee's raw slots BEFORE storing tagged return value */
+    for (uint32_t zi = 0u; zi < pop_raw; zi++) {
+      regs[cur_base + zi].val = MW_VAL_NULL;
+    }
+    if (ret_reg != 0xFFu) {
+      MwCallFrame *caller = &mw_arr_frames(farr)[ex->frame_count - 1u];
       regs[caller->reg_base + ret_reg].val = ret_val;
     }
   }
@@ -1230,13 +1696,18 @@ static MW_NOINLINE MwResult mw_slow_return_raw(MwVM *vm, MwReg ret_reg_val) {
   MwExecState *ex = mw_vm_exec(vm);
   MwObjArray *farr = (MwObjArray *)mw_as_ram_ptr(vm, ex->frames);
   MwCallFrame *cf = &mw_arr_frames(farr)[ex->frame_count - 1u];
+  uint32_t cur_base = cf->reg_base;
   uint8_t ret_reg = cf->ret_reg;
+  uint8_t pop_raw = mw_callee_fn(vm, cf->callee)->num_raw_regs;
   ex->frame_count--;
 
   MwReg *regs = mw_exec_regs_ptr(vm, ex);
   if (ex->frame_count == 0u) {
     regs[0] = ret_reg_val;
     return MW_RESULT_OK;
+  }
+  for (uint32_t zi = 0u; zi < pop_raw; zi++) {
+    regs[cur_base + zi].val = MW_VAL_NULL;
   }
   if (ret_reg != 0xFFu) {
     MwCallFrame *caller = &mw_arr_frames(farr)[ex->frame_count - 1u];
@@ -1250,15 +1721,21 @@ static MwValue mw_resolve_active_module(MwVM *vm, const MwCallFrame *cf, const M
     return fn->module;
   }
   uint8_t seg = mw_callee_seg(vm, cf->callee);
-  if (seg != 0u && mw_is_obj(vm->modules)) {
+  if (seg != 0u) {
+    MwValue rm = mw_rom_mod_at(vm, seg);
+    if (mw_is_ram_obj(rm)) {
+      return rm;
+    }
+    if (mw_is_obj(vm->modules)) {
 #if MW_VALUE_BITS == 32
-    MwValue seg_key = mw_int31_val((int32_t)seg);
+      MwValue seg_key = mw_int31_val((int32_t)seg);
 #else
-    MwValue seg_key = mw_double_val((double)seg);
+      MwValue seg_key = mw_double_val((double)seg);
 #endif
-    MwValue mod = MW_VAL_NULL;
-    if (mw_map_get(vm, vm->modules, seg_key, &mod, NULL)) {
-      return mod;
+      MwValue mod = MW_VAL_NULL;
+      if (mw_map_get(vm, vm->modules, seg_key, &mod, NULL)) {
+        return mod;
+      }
     }
   }
   return MW_VAL_NULL;
@@ -1384,6 +1861,24 @@ static MW_NOINLINE MwResult mw_slow_list_get(MwVM *vm, uint32_t dst, uint32_t lr
       mw_roots_leave(&rs);
       return MW_RESULT_OK;
     }
+    if (m.type == MW_METHOD_FOREIGN) {
+      mw_roots_leave(&rs);
+      if (!mw_is_ram_obj(vm->foreign_methods) || m.payload >= vm->foreign_method_count) {
+        return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      }
+      const MwObjRawBytes *fmb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+      MwForeignMethodFn ffn = NULL;
+      memcpy(&ffn, mw_raw_data_const(fmb) + (size_t)m.payload * sizeof(MwForeignMethodFn),
+             sizeof(MwForeignMethodFn));
+      if (ffn == NULL) { return mw_vm_runtime_error(vm, MW_VAL_NULL); }
+      MwResult fr = mw_invoke_foreign_fn(vm, ffn, abs_scratch, m.arity);
+      if (fr != MW_RESULT_OK) { return fr; }
+      ex = mw_vm_exec(vm);
+      cf = mw_cur_frame(vm);
+      mw_exec_regs_ptr(vm, ex)[cf->reg_base + dst].val =
+          mw_exec_regs_ptr(vm, ex)[abs_scratch].val;
+      return MW_RESULT_OK;
+    }
     if (m.type == MW_METHOD_BLOCK_RAM || m.type == MW_METHOD_BLOCK_ROM) {
       MwValue callee = (m.type == MW_METHOD_BLOCK_ROM) ? (MwValue)m.payload : mw_ram_val(m.payload);
       uint16_t owner = cid;
@@ -1433,7 +1928,8 @@ static MW_NOINLINE MwResult mw_slow_list_set(MwVM *vm, uint32_t lreg, uint32_t i
   uint16_t lookup_cid = mw_lookup_recv_cid(vm, lv);
   MwMethodEntry m;
   if (mw_mlc_lookup(vm, lookup_cid, MW_SYM_SUBSCRIPT_SET, &m) &&
-      (m.type == MW_METHOD_BLOCK_RAM || m.type == MW_METHOD_BLOCK_ROM)) {
+      (m.type == MW_METHOD_BLOCK_RAM || m.type == MW_METHOD_BLOCK_ROM ||
+       m.type == MW_METHOD_PRIMITIVE || m.type == MW_METHOD_FOREIGN)) {
     const MwObjFn *cur_fn = mw_callee_fn(vm, cf->callee);
     uint32_t scratch_base = (uint32_t)cur_fn->max_regs;
     uint32_t abs_scratch = (uint32_t)cf->reg_base + scratch_base;
@@ -1450,13 +1946,45 @@ static MW_NOINLINE MwResult mw_slow_list_set(MwVM *vm, uint32_t lreg, uint32_t i
     regs[abs_scratch].val = mw_root_get(&rs, rlv);
     regs[abs_scratch + 1u].val = mw_root_get(&rs, riv);
     regs[abs_scratch + 2u].val = mw_root_get(&rs, rvv);
+    mw_roots_leave(&rs);
+    if (m.type == MW_METHOD_PRIMITIVE) {
+      if (m.payload >= vm->prim_count || vm->prim_table == NULL) {
+        return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      }
+      const MwPrimitiveFn *prims = (const MwPrimitiveFn *)vm->prim_table;
+      if (!prims[m.payload](vm, abs_scratch, 2u)) {
+        MwValue err = vm->heap.oom_flag ? MW_ROM_STR_OOM : mw_vm_exec(vm)->error;
+        return mw_vm_runtime_error(vm, err);
+      }
+      ex = mw_vm_exec(vm);
+      cf = mw_cur_frame(vm);
+      regs = mw_exec_regs_ptr(vm, ex);
+      regs[cf->reg_base + vreg].val = regs[abs_scratch].val;
+      return MW_RESULT_OK;
+    }
+    if (m.type == MW_METHOD_FOREIGN) {
+      if (!mw_is_ram_obj(vm->foreign_methods) || m.payload >= vm->foreign_method_count) {
+        return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      }
+      const MwObjRawBytes *fmb = (const MwObjRawBytes *)mw_as_obj(vm, vm->foreign_methods);
+      MwForeignMethodFn ffn = NULL;
+      memcpy(&ffn, mw_raw_data_const(fmb) + (size_t)m.payload * sizeof(MwForeignMethodFn),
+             sizeof(MwForeignMethodFn));
+      if (ffn == NULL) { return mw_vm_runtime_error(vm, MW_VAL_NULL); }
+      MwResult fr = mw_invoke_foreign_fn(vm, ffn, abs_scratch, 2u);
+      if (fr != MW_RESULT_OK) { return fr; }
+      ex = mw_vm_exec(vm);
+      cf = mw_cur_frame(vm);
+      regs = mw_exec_regs_ptr(vm, ex);
+      regs[cf->reg_base + vreg].val = regs[abs_scratch].val;
+      return MW_RESULT_OK;
+    }
     MwValue callee = (m.type == MW_METHOD_BLOCK_ROM) ? (MwValue)m.payload : mw_ram_val(m.payload);
     uint16_t owner = cid;
     if (mw_is_obj(callee) && mw_hdr_type(mw_as_obj(vm, callee)->hdr) == MW_OBJ_CLOSURE) {
       owner = mw_closure_owner_class_id((const MwObjClosure *)mw_as_obj(vm, callee));
     }
     MwResult r = mw_push_or_tail_frame(vm, scratch_base, vreg, callee, owner, 0u, false);
-    mw_roots_leave(&rs);
     return r;
   }
   return mw_vm_runtime_error(vm, MW_VAL_NULL);
@@ -1561,21 +2089,51 @@ static MW_NOINLINE MwResult mw_slow_struct_store(MwVM *vm, uint32_t src_reg, uin
 static MW_NOINLINE MwResult mw_slow_guard_num(MwVM *vm, MwReg *base, uint32_t dst, uint32_t src,
                                               uint32_t kind) {
   MwValue v = base[src].val;
+  if ((kind & 0x80u) != 0u) {
+    /* Unbox POD value struct (`slots = (kind & 0x7F) + 1`) from MW_OBJ_RAW_BYTES(STRUCT_POD) */
+    uint32_t slots = (kind & 0x7Fu) + 1u;
+    if (!mw_is_obj(v)) {
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Expected value struct.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
+    }
+    const MwObj *o = mw_as_obj(vm, v);
+    if (mw_hdr_type(o->hdr) != MW_OBJ_RAW_BYTES ||
+        mw_hdr_flags(o->hdr) != MW_RAW_FLAG_STRUCT_POD ||
+        (mw_hdr_aux24(o->hdr) & 0xFFu) != slots) {
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Struct type mismatch.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
+    }
+    const uint8_t *raw = mw_raw_data_const((const MwObjRawBytes *)o);
+    for (uint32_t i = 0u; i < slots; i++) {
+      uint32_t w;
+      memcpy(&w, raw + i * 4u, 4u);
+      base[dst + i].u32 = w;
+    }
+    return MW_RESULT_OK;
+  }
   if (kind == MW_RAW_BOOL) {
     if (!mw_is_bool(v)) {
-      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Expected Bool.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
     }
     base[dst].u32 = mw_as_bool(v) ? 1u : 0u;
     return MW_RESULT_OK;
   }
   if (!mw_is_num(vm, v)) {
-    return mw_vm_runtime_error(vm, MW_VAL_NULL);
+    MwValue emsg = MW_VAL_NULL;
+    (void)mw_make_cstring(vm, "TypeError: Expected Num.", &emsg);
+    return mw_vm_runtime_error(vm, emsg);
   }
   if (kind == MW_RAW_I32) {
     MwFloat d = mw_as_num(vm, v);
     int32_t i = mw_num_to_i32(vm, v);
     if ((MwFloat)i != d) {
-      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Expected Int.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
     }
     base[dst].i32 = i;
     return MW_RESULT_OK;
@@ -1583,7 +2141,9 @@ static MW_NOINLINE MwResult mw_slow_guard_num(MwVM *vm, MwReg *base, uint32_t ds
   if (kind == MW_RAW_U32) {
     MwFloat d = mw_as_num(vm, v);
     if (d < MW_F(0.0) || d > MW_F(4294967295.0)) {
-      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Expected U32.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
     }
     base[dst].u32 = mw_num_to_u32(vm, v);
     return MW_RESULT_OK;
@@ -1592,7 +2152,9 @@ static MW_NOINLINE MwResult mw_slow_guard_num(MwVM *vm, MwReg *base, uint32_t ds
     MwFloat d = mw_as_num(vm, v);
     int32_t i = mw_num_to_i32(vm, v);
     if ((MwFloat)i != d || i < 0 || i > 255) {
-      return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      MwValue emsg = MW_VAL_NULL;
+      (void)mw_make_cstring(vm, "TypeError: Expected U8.", &emsg);
+      return mw_vm_runtime_error(vm, emsg);
     }
     base[dst].u32 = (uint32_t)i;
     return MW_RESULT_OK;
@@ -1607,6 +2169,27 @@ static MW_NOINLINE MwResult mw_slow_guard_num(MwVM *vm, MwReg *base, uint32_t ds
 static MW_NOINLINE MwResult mw_slow_box_raw(MwVM *vm, uint32_t dst, uint32_t src, uint32_t kind) {
   MwExecState *ex = mw_vm_exec(vm);
   MwCallFrame *cf = mw_cur_frame(vm);
+  if ((kind & 0x80u) != 0u) {
+    /* Box POD value struct (`slots = (kind & 0x7F) + 1`) into MW_OBJ_RAW_BYTES(STRUCT_POD) */
+    uint32_t slots = (kind & 0x7Fu) + 1u;
+    uint32_t nbytes = slots * 4u;
+    uint32_t off = mw_alloc_raw(vm, (uint32_t)sizeof(MwObjRawBytes) + nbytes);
+    if (off == 0u) {
+      return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+    }
+    ex = mw_vm_exec(vm);
+    cf = mw_cur_frame(vm);
+    const MwReg *base = mw_exec_regs_ptr(vm, ex) + cf->reg_base;
+    MwObjRawBytes *rb = (MwObjRawBytes *)(vm->heap_base + off);
+    rb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_STRUCT_POD, slots);
+    uint8_t *outp = mw_raw_data(rb);
+    for (uint32_t i = 0u; i < slots; i++) {
+      uint32_t w = base[src + i].u32;
+      memcpy(outp + i * 4u, &w, 4u);
+    }
+    mw_exec_regs_ptr(vm, ex)[cf->reg_base + dst].val = mw_ram_val(off);
+    return MW_RESULT_OK;
+  }
   MwReg raw = mw_exec_regs_ptr(vm, ex)[cf->reg_base + src];
   MwValue out = MW_VAL_NULL;
 
@@ -1921,11 +2504,53 @@ static MW_NOINLINE MwResult mw_slow_meta_def(MwVM *vm, uint32_t a, uint32_t b, u
     uint16_t cls_cid = 0xFFFFu;
     MwValue cls_val = MW_VAL_NULL;
     if (!mw_new_class(vm, mw_root_get(&rs, rname), mw_root_get(&rs, rsup), num_fields,
-                      0xFFFFFFFFu, false, &cls_cid, &cls_val)) {
+                      0xFFFFFFFFu, is_foreign_cls, &cls_cid, &cls_val)) {
       mw_roots_leave(&rs);
       return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
     }
     MwRoot rcls = mw_root_push(&rs, cls_val);
+
+    /* Query embedder for foreign class allocate/finalize hooks */
+    if (is_foreign_cls) {
+      if (vm->config.bind_foreign_class_fn == NULL) {
+        mw_roots_leave(&rs);
+        MwValue emsg = MW_VAL_NULL;
+        (void)mw_make_cstring(vm, "Could not find foreign class.", &emsg);
+        return mw_vm_runtime_error(vm, emsg);
+      }
+      char mod_buf[96], cls_buf[96];
+      const char *mname_c = "main";
+      cf = mw_cur_frame(vm);
+      cur_fn = mw_callee_fn(vm, cf->callee);
+      MwValue mv = mw_resolve_active_module(vm, cf, cur_fn);
+      if (mw_is_obj(mv)) {
+        const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mv);
+        if (mw_is_string(vm, mo->name)) {
+          uint8_t sc[4];
+          MwStrSlice sl = mw_str_view(vm, mo->name, sc);
+          size_t n = (sl.len < sizeof(mod_buf) - 1u) ? (size_t)sl.len : (sizeof(mod_buf) - 1u);
+          memcpy(mod_buf, sl.ptr, n);
+          mod_buf[n] = '\0';
+          mname_c = mod_buf;
+        }
+      }
+      uint8_t sc2[4];
+      MwStrSlice csl = mw_str_view(vm, mw_root_get(&rs, rname), sc2);
+      size_t cn = (csl.len < sizeof(cls_buf) - 1u) ? (size_t)csl.len : (sizeof(cls_buf) - 1u);
+      memcpy(cls_buf, csl.ptr, cn);
+      cls_buf[cn] = '\0';
+      MwForeignClassMethods fcm = vm->config.bind_foreign_class_fn(vm, mname_c, cls_buf);
+      if (fcm.allocate == NULL) {
+        mw_roots_leave(&rs);
+        MwValue emsg = MW_VAL_NULL;
+        (void)mw_make_cstring(vm, "Could not find foreign class allocator.", &emsg);
+        return mw_vm_runtime_error(vm, emsg);
+      }
+      if (!mw_set_foreign_class_hooks(vm, cls_cid, fcm)) {
+        mw_roots_leave(&rs);
+        return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+      }
+    }
     /* Build "<Name> metaclass" string */
     MwValue meta_name = mw_root_get(&rs, rname);
     {
@@ -1956,12 +2581,94 @@ static MW_NOINLINE MwResult mw_slow_meta_def(MwVM *vm, uint32_t a, uint32_t b, u
 
   if (c == 1u) {
     /* META_DEF_BIND_METHOD: bind K[aux >> 16] on R[a] (b: 0=inst, 1=static, 2=ctor, 3=foreign inst, 4=foreign static) at sym (aux & 0xFFFF) */
+    uint16_t sym_id = mw_remap_sym(vm, seg, (uint16_t)(aux & 0xFFFFu));
     if (b == 3u || b == 4u) {
-      MwValue emsg = MW_VAL_NULL;
-      (void)mw_make_cstring(vm, "Could not find foreign method.", &emsg);
-      return mw_vm_runtime_error(vm, emsg);
+      if (vm->config.bind_foreign_method_fn == NULL) {
+        MwValue emsg = MW_VAL_NULL;
+        (void)mw_make_cstring(vm, "Could not find foreign method.", &emsg);
+        return mw_vm_runtime_error(vm, emsg);
+      }
+      MwExecState *ex = mw_vm_exec(vm);
+      MwValue cls_val = mw_exec_regs_ptr(vm, ex)[cf->reg_base + a].val;
+      if (!mw_is_ram_obj(cls_val)) {
+        return mw_vm_runtime_error(vm, MW_VAL_NULL);
+      }
+      bool is_static = (b == 4u);
+      const MwObjClass *cls = (const MwObjClass *)mw_as_obj(vm, cls_val);
+      MwValue target_cls = is_static ? cls->metaclass : cls_val;
+      if (!mw_is_ram_obj(target_cls)) { target_cls = cls_val; }
+
+      char mod_buf[96], cls_buf[96], sig_buf[96];
+      const char *mname_c = "main";
+      MwValue mv = mw_resolve_active_module(vm, cf, cur_fn);
+      if (mw_is_obj(mv)) {
+        const MwObjModule *mo = (const MwObjModule *)mw_as_obj(vm, mv);
+        if (mw_is_string(vm, mo->name)) {
+          uint8_t sc[4];
+          MwStrSlice sl = mw_str_view(vm, mo->name, sc);
+          size_t n = (sl.len < sizeof(mod_buf) - 1u) ? (size_t)sl.len : (sizeof(mod_buf) - 1u);
+          memcpy(mod_buf, sl.ptr, n);
+          mod_buf[n] = '\0';
+          mname_c = mod_buf;
+        }
+      }
+      {
+        uint8_t sc[4];
+        MwStrSlice csl = mw_str_view(vm, cls->name, sc);
+        size_t n = (csl.len < sizeof(cls_buf) - 1u) ? (size_t)csl.len : (sizeof(cls_buf) - 1u);
+        memcpy(cls_buf, csl.ptr, n);
+        cls_buf[n] = '\0';
+      }
+      static const char *const k_core_sigs[30] = {
+        "+(_)", "-(_)", "*(_)", "/(_)", "%(_)", "-", "==(_)", "!=(_)", "<(_)", "<=(_)",
+        ">(_)", ">=(_)", "!", "&(_)", "|(_)", "^(_)", "~", "<<(_)", ">>(_)", "[_]",
+        "[_]=(_)", "iterate(_)", "iteratorValue(_)", "toString", "add(_)", "count",
+        "..(_)", "...(_)", "is(_)", "print(_)"
+      };
+      const char *sig_c = "";
+      if (sym_id < 30u) {
+        sig_c = k_core_sigs[sym_id];
+      } else if (sym_id >= MW_SYM_CORE_BASE && mw_is_obj(vm->method_names)) {
+        uint32_t dyn_idx = (uint32_t)sym_id - MW_SYM_CORE_BASE;
+        if (dyn_idx < vm->method_count) {
+          const MwObjArray *marr = (const MwObjArray *)mw_as_obj(vm, vm->method_names);
+          MwValue sv = ((const MwValue *)(marr + 1))[dyn_idx];
+          if (mw_is_string(vm, sv)) {
+            uint8_t sc[4];
+            MwStrSlice sl = mw_str_view(vm, sv, sc);
+            size_t n = (sl.len < sizeof(sig_buf) - 1u) ? (size_t)sl.len : (sizeof(sig_buf) - 1u);
+            memcpy(sig_buf, sl.ptr, n);
+            sig_buf[n] = '\0';
+            sig_c = sig_buf;
+          }
+        }
+      }
+      MwForeignMethodFn ffn = vm->config.bind_foreign_method_fn(vm, mname_c, cls_buf, is_static, sig_c);
+      if (ffn == NULL) {
+        MwValue emsg = MW_VAL_NULL;
+        (void)mw_make_cstring(vm, "Could not find foreign method.", &emsg);
+        return mw_vm_runtime_error(vm, emsg);
+      }
+      MwRootScope rs = mw_roots_enter(vm);
+      MwRoot rtcls = mw_root_push(&rs, target_cls);
+      uint32_t fidx = 0u;
+      if (!mw_register_foreign_method(vm, ffn, &fidx)) {
+        mw_roots_leave(&rs);
+        return mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
+      }
+      uint8_t farity = 0u;
+      for (const char *p = sig_c; *p != '\0'; p++) {
+        if (*p == '_') { farity++; }
+      }
+      MwMethodEntry me;
+      me.symbol = sym_id;
+      me.type = (uint8_t)MW_METHOD_FOREIGN;
+      me.arity = farity;
+      me.payload = fidx;
+      bool ok = mw_class_bind_method(vm, mw_root_get(&rs, rtcls), me);
+      mw_roots_leave(&rs);
+      return ok ? MW_RESULT_OK : mw_vm_runtime_error(vm, MW_ROM_STR_OOM);
     }
-    uint16_t sym_id = (uint16_t)(aux & 0xFFFFu);
     uint16_t fn_k = (uint16_t)((aux >> 16u) & 0xFFFFu);
     MwExecState *ex = mw_vm_exec(vm);
     MwValue cls_val = mw_exec_regs_ptr(vm, ex)[cf->reg_base + a].val;
@@ -2238,7 +2945,7 @@ typedef MwResult(MW_OP_CC *MwOpHandler)(MW_VM_PARAMS);
 #define MW_DECL_OP(name) static MwResult MW_OP_CC mw_op_##name(MW_VM_PARAMS);
 #define MW_TBL_OP(name)  mw_op_##name,
 MW_OP_LIST(MW_DECL_OP)
-static const MwOpHandler mw_dispatch_table[MW_OP_COUNT] = { MW_OP_LIST(MW_TBL_OP) };
+static const MwOpHandler MW_DISPATCH_TABLE_ATTR mw_dispatch_table[MW_OP_COUNT] = { MW_OP_LIST(MW_TBL_OP) };
 #undef MW_DECL_OP
 #undef MW_TBL_OP
 
@@ -2280,7 +2987,7 @@ MW_HOT_FUNC MwResult mw_vm_run(MwVM *vm) {
 #define MW_LBL_OP(name) &&mw_lbl_##name,
   _Pragma("GCC diagnostic push")
   _Pragma("GCC diagnostic ignored \"-Wpedantic\"")
-  static const void *const mw_dispatch_table[MW_OP_COUNT] = { MW_OP_LIST(MW_LBL_OP) };
+  static const void *const MW_DISPATCH_TABLE_ATTR mw_dispatch_table[MW_OP_COUNT] = { MW_OP_LIST(MW_LBL_OP) };
   _Pragma("GCC diagnostic pop")
 #undef MW_LBL_OP
 

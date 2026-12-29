@@ -22,6 +22,9 @@ static void cli_error(MwVM *vm, MwErrorType type, const char *module, int line,
   (void)vm;
   if (type == MW_ERROR_COMPILE) {
     fprintf(stderr, "[%s line %d] Error: %s\n", module, line, message);
+  } else if (type == MW_ERROR_STACK_TRACE) {
+    fprintf(stderr, "[%s line %d] in %s\n",
+            module != NULL ? module : "main", line, message != NULL ? message : "(script)");
   } else if (type == MW_ERROR_OUT_OF_MEMORY) {
     fprintf(stderr, "Out of memory.\n");
   } else {

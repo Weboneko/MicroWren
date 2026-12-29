@@ -52,6 +52,7 @@ static void test_untyped_wren_basics_and_loops(void) {
   MW_CHECK(strcmp(g_out_buf, "4950\n100\n42\nhi 4950!\n") == 0);
 }
 
+#if MW_OPT_GRADUAL_TYPES && MW_OPT_STRUCTS
 static void test_gradual_types_and_strict_mode(void) {
   /* #!strict typed Int loop, Float math, Bool, and contextual `struct Vec3`! */
   const char *src =
@@ -87,6 +88,7 @@ static void test_gradual_types_and_strict_mode(void) {
   MW_CHECK_EQ_U32(run_wren_snippet(contextual_struct), MW_RESULT_OK);
   MW_CHECK(strcmp(g_out_buf, "99\n") == 0);
 }
+#endif
 
 static void test_control_flow_short_circuit_and_ternary(void) {
   const char *src =
@@ -199,7 +201,9 @@ int main(void) {
   printf("Running test_compiler (BITS=%d, FLOAT64=%d, STRESS_GC=%d)...\n",
          MW_VALUE_BITS, MW_OPT_FLOAT64, MW_STRESS_GC);
   MW_RUN_TEST(test_untyped_wren_basics_and_loops);
+#if MW_OPT_GRADUAL_TYPES && MW_OPT_STRUCTS
   MW_RUN_TEST(test_gradual_types_and_strict_mode);
+#endif
   MW_RUN_TEST(test_control_flow_short_circuit_and_ternary);
   MW_RUN_TEST(test_classes_inheritance_and_operators);
   MW_RUN_TEST(test_closures_and_upvalues);

@@ -24,8 +24,9 @@ typedef struct {
 } MwMwbEmitter;
 
 static uint32_t emit_alloc_aligned(MwMwbEmitter *e, size_t nbytes) {
-  size_t aligned_pos = (e->pos + 3u) & ~(size_t)3u;
-  size_t aligned_sz = (nbytes + 3u) & ~(size_t)3u;
+  const size_t align_mask = sizeof(MwValue) - 1u;
+  size_t aligned_pos = (e->pos + align_mask) & ~align_mask;
+  size_t aligned_sz = (nbytes + align_mask) & ~align_mask;
   if (aligned_pos + aligned_sz > e->cap) {
     e->overflow = true;
     return 0u;
@@ -210,12 +211,28 @@ MwResult mw_mwb_emit(MwVM *vm, MwValue root_fn, uint8_t *out_buf, size_t out_cap
       kpool_rom = mw_rom_val(0u, k_off);
     }
 
-    /* 3. Fill MwObjFn header & fields at pre-reserved slot */
+    /* 3. Optional debug metadata (debug_name & RLE debug_lines) */
+    MwValue dbg_name_rom = MW_VAL_NULL;
+    MwValue dbg_lines_rom = MW_VAL_NULL;
+#if MW_OPT_DEBUG_NAMES
+    if (!mw_is_null(src->debug_name)) {
+      dbg_name_rom = emit_const_value(&e, src->debug_name);
+      if (e.overflow) { return MW_RESULT_OUT_OF_MEMORY; }
+    }
+    if (!mw_is_null(src->debug_lines)) {
+      dbg_lines_rom = emit_const_value(&e, src->debug_lines);
+      if (e.overflow) { return MW_RESULT_OUT_OF_MEMORY; }
+    }
+#endif
+
+    /* 4. Fill MwObjFn header & fields at pre-reserved slot */
     MwObjFn *dst_fn = (MwObjFn *)(e.buf + e.fn_rom_offs[i]);
     dst_fn->hdr.word = mw_hdr_make(MW_OBJ_FN, MW_FN_FLAG_ROM, 0u);
     dst_fn->code = mw_rom_val(0u, code_off);
     dst_fn->constants = kpool_rom;
     dst_fn->module = MW_VAL_NULL;
+    dst_fn->debug_name = dbg_name_rom;
+    dst_fn->debug_lines = dbg_lines_rom;
     dst_fn->arity = src->arity;
     dst_fn->num_upvalues = src->num_upvalues;
     dst_fn->num_raw_regs = src->num_raw_regs;
@@ -224,15 +241,15 @@ MwResult mw_mwb_emit(MwVM *vm, MwValue root_fn, uint8_t *out_buf, size_t out_cap
     dst_fn->sig_id = src->sig_id;
   }
 
-  /* Emit interned symbol table (symbols >= MW_SYM_CORE_BASE) */
+  /* Emit ALL interned dynamic symbols (0-indexed in vm->method_names -> MW_SYM_CORE_BASE + s) */
   uint32_t sym_table_off = (uint32_t)((e.pos + 3u) & ~(size_t)3u);
   e.pos = sym_table_off;
   uint32_t sym_count = 0u;
-  if (mw_is_obj(vm->method_names) && vm->method_count > MW_SYM_CORE_BASE) {
+  if (mw_is_obj(vm->method_names) && vm->method_count > 0u) {
     const MwObjArray *marr = (const MwObjArray *)mw_as_obj(vm, vm->method_names);
     const MwValue *mvals = (const MwValue *)(marr + 1);
     uint8_t scratch[4];
-    for (uint32_t s = MW_SYM_CORE_BASE; s < vm->method_count; s++) {
+    for (uint32_t s = 0u; s < vm->method_count; s++) {
       MwStrSlice sl = mw_str_view(vm, mvals[s], scratch);
       if (e.pos + 2u + (size_t)sl.len > e.cap) {
         return MW_RESULT_OUT_OF_MEMORY;
@@ -247,13 +264,23 @@ MwResult mw_mwb_emit(MwVM *vm, MwValue root_fn, uint8_t *out_buf, size_t out_cap
     }
   }
 
-  /* Pad final image length to 4-byte boundary */
-  size_t total_size = (e.pos + 3u) & ~(size_t)3u;
+  /* Pad final image length to sizeof(MwValue) boundary (4B in 32-bit, 8B in 64-bit) */
+  size_t total_size = (e.pos + (sizeof(MwValue) - 1u)) & ~(sizeof(MwValue) - 1u);
   if (total_size > e.cap) {
     return MW_RESULT_OUT_OF_MEMORY;
   }
   while (e.pos < total_size) {
     e.buf[e.pos++] = 0u;
+  }
+
+  /* Capture exact module variable count from root function's module */
+  uint32_t mod_var_count = 0u;
+  {
+    const MwObjFn *rfn = (const MwObjFn *)mw_as_obj(vm, root_fn);
+    if (mw_is_obj(rfn->module)) {
+      const MwObjModule *rm = (const MwObjModule *)mw_as_obj(vm, rfn->module);
+      mod_var_count = rm->var_count;
+    }
   }
 
   /* Fill 72-byte header & compute IEEE 802.3 CRC32 over bytes [16 .. total_size) */
@@ -273,6 +300,7 @@ MwResult mw_mwb_emit(MwVM *vm, MwValue root_fn, uint8_t *out_buf, size_t out_cap
   hdr.fn_count = e.fn_count;
   hdr.sym_table_off = sym_table_off;
   hdr.sym_count = sym_count;
+  hdr.mod_var_count = mod_var_count;
   memcpy(e.buf, &hdr, sizeof(hdr));
 
   hdr.crc32 = mw_crc32(e.buf + 16u, total_size - 16u);

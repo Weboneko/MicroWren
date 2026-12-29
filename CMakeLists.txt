@@ -185,6 +185,7 @@ if(MW_ENABLE_TESTS)
   mw_add_unit_test(test_core_api tests/unit/test_core_api.c)
   mw_add_unit_test(test_compiler tests/unit/test_compiler.c)
   mw_add_unit_test(test_mwb_verifier tests/unit/test_mwb_verifier.c)
+  mw_add_unit_test(test_embedding_api tests/unit/test_embedding_api.c)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -215,4 +216,18 @@ if(MW_OPT_COMPILER)
     C_EXTENSIONS OFF
   )
   mw_apply_compile_options(mwren-cc)
+
+  if(MW_ENABLE_TESTS AND MW_OPT_GRADUAL_TYPES AND MW_OPT_STRUCTS AND MW_OPT_TYPED_LISTS)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+      add_test(
+        NAME test_typed_and_mwb
+        COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/typed/run_typed_tests.py
+          $<TARGET_FILE:mwren-cli>
+          $<TARGET_FILE:mwren-cc>
+          ${CMAKE_CURRENT_SOURCE_DIR}
+      )
+    endif()
+  endif()
 endif()

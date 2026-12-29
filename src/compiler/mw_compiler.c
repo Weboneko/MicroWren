@@ -15,8 +15,8 @@
 
 #define MW_REG_REF_BIT            0x80u
 #define MW_REG_MAX_HALF           120u
-#define MW_MAX_CODE_WORDS         8192u
-#define MW_MAX_CONSTS             2048u
+#define MW_MAX_CODE_WORDS         4096u
+#define MW_MAX_CONSTS             1024u
 #define MW_MAX_UPVALS             256u
 #define MW_MAX_CLASSES            64u
 #define MW_MAX_CLASS_FIELDS_POOL  512u
@@ -82,11 +82,26 @@ typedef struct {
 } MwStructFieldInfo;
 
 typedef struct {
-  uint32_t          name_off;
-  uint16_t          name_len;
-  uint8_t           field_count;
-  uint8_t           total_slots;
-  MwStructFieldInfo fields[MW_MAX_STRUCT_FIELDS];
+  uint32_t name_off;
+  uint16_t name_len;
+  uint16_t sym;
+  MwTypeId ret_type;
+  uint8_t  arity;
+  uint8_t  kind;     /* 0=getter, 1=method */
+} MwStructMethodInfo;
+
+#define MW_MAX_STRUCT_METHODS 8u
+
+typedef struct {
+  uint32_t           name_off;
+  uint16_t           name_len;
+  uint16_t           cls_var_idx; /* Companion class module var for struct methods */
+  uint8_t            field_count;
+  uint8_t            total_slots;
+  uint8_t            method_count;
+  uint8_t            has_companion;
+  MwStructFieldInfo  fields[MW_MAX_STRUCT_FIELDS];
+  MwStructMethodInfo methods[MW_MAX_STRUCT_METHODS];
 } MwStructInfo;
 
 typedef struct {
@@ -179,6 +194,9 @@ typedef struct {
   uint32_t            upval_count;
 
   uint32_t            code[MW_MAX_CODE_WORDS];
+#if MW_OPT_DEBUG_NAMES
+  uint16_t            code_lines[MW_MAX_CODE_WORDS];
+#endif
   uint32_t            code_count;
 
   MwValue             consts[MW_MAX_CONSTS];
@@ -314,6 +332,12 @@ static uint32_t emit_word(MwCompileCtx *ctx, uint32_t word) {
     return 0u;
   }
   uint32_t pc = ctx->code_count - ctx->fn->code_base;
+#if MW_OPT_DEBUG_NAMES
+  int ln = (ctx->lex.previous.line > 0) ? ctx->lex.previous.line : ctx->lex.current.line;
+  if (ln < 1) { ln = 1; }
+  if (ln > 65535) { ln = 65535; }
+  ctx->code_lines[ctx->code_count] = (uint16_t)ln;
+#endif
   ctx->code[ctx->code_count++] = word;
   return pc;
 }
@@ -555,9 +579,28 @@ static uint8_t type_slots(const MwCompileCtx *ctx, MwTypeId t) {
   return 1u;
 }
 
+static MwModVarInfo *find_mod_var(MwCompileCtx *ctx, const char *name, uint32_t len);
+static MwModVarInfo *add_mod_var(MwCompileCtx *ctx, uint32_t name_off, uint16_t name_len,
+                                 MwTypeId type, bool is_def, int line);
+
 static MwTypeId parse_type_expr(MwCompileCtx *ctx) {
   MwTypeId base = MW_TYPE_ID_ANY;
-  if (ctx->lex.current.type == MW_TOK_NAME) {
+  if (ctx->lex.current.type == MW_TOK_LEFT_PAREN) {
+    /* Function type syntax: `(T1, T2) -> R` or `() -> R` */
+    mw_lexer_advance(&ctx->lex);
+    ignore_newlines(ctx);
+    if (ctx->lex.current.type != MW_TOK_RIGHT_PAREN) {
+      do {
+        ignore_newlines(ctx);
+        (void)parse_type_expr(ctx);
+        ignore_newlines(ctx);
+      } while (match_tok(ctx, MW_TOK_COMMA));
+    }
+    consume_tok(ctx, MW_TOK_RIGHT_PAREN, "Expect ')' after function type parameters.");
+    consume_tok(ctx, MW_TOK_ARROW, "Expect '->' in function type.");
+    (void)parse_type_expr(ctx);
+    base = MW_TYPE_ID_FN;
+  } else if (ctx->lex.current.type == MW_TOK_NAME) {
     MwToken t = ctx->lex.current;
     mw_lexer_advance(&ctx->lex);
     if (tok_eq_cstr(ctx, &t, "Any"))             { base = MW_TYPE_ID_ANY; }
@@ -574,18 +617,32 @@ static MwTypeId parse_type_expr(MwCompileCtx *ctx) {
     else if (tok_eq_cstr(ctx, &t, "Map"))        { base = MW_TYPE_ID_MAP; }
     else if (tok_eq_cstr(ctx, &t, "Range"))      { base = MW_TYPE_ID_RANGE; }
     else if (tok_eq_cstr(ctx, &t, "ByteBuffer")) { base = MW_TYPE_ID_BYTEBUF; }
+    else if (tok_eq_cstr(ctx, &t, "Fn"))         { base = MW_TYPE_ID_FN; }
     else {
       uint32_t sidx = 0u;
       if (find_struct(ctx, ctx->lex.source + t.start, t.length, &sidx) != NULL) {
         base = (MwTypeId)(MW_TYPE_ID_STRUCT_BASE + sidx);
       } else {
-        base = MW_TYPE_ID_ANY; /* User class name */
+        /* User-defined class name -> bind to module var for runtime IS_TYPE guard! */
+        MwModVarInfo *mv = find_mod_var(ctx, ctx->lex.source + t.start, t.length);
+        if (mv == NULL && !is_local_name(ctx->lex.source + t.start, t.length)) {
+          mv = add_mod_var(ctx, t.start, (uint16_t)t.length, MW_TYPE_ID_ANY, false, t.line);
+        }
+        if (mv != NULL && mv->var_idx < 0x3E00u) {
+          base = (MwTypeId)(MW_TYPE_ID_CLASS_BASE + mv->var_idx);
+        } else {
+          base = MW_TYPE_ID_ANY;
+        }
       }
     }
-    /* Optional generic arguments `<T, ...>` */
+    /* Optional generic arguments `<T, ...>` (specializes List<Int/U32/U8/Float>!) */
     if (match_tok(ctx, MW_TOK_LT)) {
+      MwTypeId arg0 = MW_TYPE_ID_ANY;
+      uint32_t arg_idx = 0u;
       do {
-        (void)parse_type_expr(ctx);
+        MwTypeId ga = parse_type_expr(ctx);
+        if (arg_idx == 0u) { arg0 = ga; }
+        arg_idx++;
       } while (match_tok(ctx, MW_TOK_COMMA));
       if (ctx->lex.current.type == MW_TOK_GTGT) {
         /* Split `>>` in O(1) for nested `List<List<Int>>`! */
@@ -593,6 +650,16 @@ static MwTypeId parse_type_expr(MwCompileCtx *ctx) {
       } else {
         consume_tok(ctx, MW_TOK_GT, "Expect '>' after generic type arguments.");
       }
+#if MW_OPT_TYPED_LISTS
+      if (base == MW_TYPE_ID_LIST && arg_idx == 1u) {
+        if (arg0 == MW_TYPE_ID_INT)        { base = MW_TYPE_ID_LIST_I32; }
+        else if (arg0 == MW_TYPE_ID_U32)   { base = MW_TYPE_ID_LIST_U32; }
+        else if (arg0 == MW_TYPE_ID_U8)    { base = MW_TYPE_ID_LIST_U8; }
+        else if (arg0 == MW_TYPE_ID_FLOAT) { base = MW_TYPE_ID_LIST_F32; }
+      }
+#else
+      MW_UNUSED(arg0);
+#endif
     }
   } else {
     comp_error(ctx, "Expect type name.");
@@ -607,13 +674,80 @@ static MwTypeId parse_type_expr(MwCompileCtx *ctx) {
   return base;
 }
 
+static uint16_t type_id_to_core_cid(MwTypeId t) {
+  MwTypeId b = (MwTypeId)(t & ~MW_TYPE_FLAG_NULLABLE);
+  switch (b) {
+    case MW_TYPE_ID_BOOL:     return MW_CLS_BOOL;
+    case MW_TYPE_ID_INT:
+    case MW_TYPE_ID_U32:
+    case MW_TYPE_ID_U8:
+    case MW_TYPE_ID_FLOAT:
+    case MW_TYPE_ID_NUM:      return MW_CLS_NUM;
+    case MW_TYPE_ID_STRING:   return MW_CLS_STRING;
+    case MW_TYPE_ID_LIST:
+    case MW_TYPE_ID_LIST_I32:
+    case MW_TYPE_ID_LIST_U32:
+    case MW_TYPE_ID_LIST_U8:
+    case MW_TYPE_ID_LIST_F32: return MW_CLS_LIST;
+    case MW_TYPE_ID_MAP:      return MW_CLS_MAP;
+    case MW_TYPE_ID_RANGE:    return MW_CLS_RANGE;
+    case MW_TYPE_ID_BYTEBUF:  return MW_CLS_BYTEBUF;
+    case MW_TYPE_ID_FN:       return MW_CLS_FN;
+    default:                  return 0xFFFFu;
+  }
+}
+
+static void emit_ref_type_guard(MwCompileCtx *ctx, uint8_t reg, MwTypeId type) {
+  bool nullable = (type & MW_TYPE_FLAG_NULLABLE) != 0u;
+  MwTypeId base = (MwTypeId)(type & ~MW_TYPE_FLAG_NULLABLE);
+  if (base == MW_TYPE_ID_ANY || base == MW_TYPE_ID_VOID || base == MW_TYPE_ID_NULL) {
+    return;
+  }
+  uint16_t cid = type_id_to_core_cid(base);
+  if (cid != 0xFFFFu) {
+    uint16_t d = (uint16_t)(cid | (nullable ? 0x8000u : 0x0000u));
+    emit_word(ctx, mw_enc_ad(MW_OP_GUARD_CLASS, reg, d));
+    return;
+  }
+  if (mw_type_is_user_class(base)) {
+    uint16_t mv_idx = (uint16_t)(base - MW_TYPE_ID_CLASS_BASE);
+    uint32_t jnull_pc = 0u;
+    if (nullable) {
+      jnull_pc = emit_word(ctx, mw_enc_asd(MW_OP_JMP_NULL, reg, 0));
+    }
+    uint8_t cls_r = alloc_ref_reg(ctx);
+    uint8_t ok_r = alloc_ref_reg(ctx);
+    emit_word(ctx, mw_enc_ad(MW_OP_GET_MODULE, cls_r, mv_idx));
+    emit_word(ctx, mw_enc_abc(MW_OP_IS_TYPE, ok_r, reg, cls_r));
+    uint32_t jok_pc = emit_word(ctx, mw_enc_asd(MW_OP_JMP_TRUE, ok_r, 0));
+    /* Guaranteed runtime TypeError via impossible class ID 0x7FFF */
+    emit_word(ctx, mw_enc_ad(MW_OP_GUARD_CLASS, reg, 0x7FFFu));
+    uint32_t end_pc = ctx->code_count - ctx->fn->code_base;
+    ctx->code[ctx->fn->code_base + jok_pc] =
+        mw_enc_asd(MW_OP_JMP_TRUE, ok_r, (int16_t)(end_pc - jok_pc - 1u));
+    if (nullable) {
+      ctx->code[ctx->fn->code_base + jnull_pc] =
+          mw_enc_asd(MW_OP_JMP_NULL, reg, (int16_t)(end_pc - jnull_pc - 1u));
+    }
+    MwExp e_ok = { ok_r, 1u, true, MW_TYPE_ID_ANY };
+    MwExp e_cls = { cls_r, 1u, true, MW_TYPE_ID_ANY };
+    free_exp(ctx, e_ok);
+    free_exp(ctx, e_cls);
+  }
+}
+
 static MwExp coerce_to_tagged(MwCompileCtx *ctx, MwExp e) {
   if ((e.reg & MW_REG_REF_BIT) != 0u) {
     return e;
   }
   uint8_t dst = alloc_ref_reg(ctx);
   uint8_t kind = MW_RAW_I32;
-  if (e.type == MW_TYPE_ID_U32)       { kind = MW_RAW_U32; }
+  if (mw_type_is_struct(e.type)) {
+    uint8_t slots = e.slots;
+    if (slots == 0u) { slots = 1u; }
+    kind = (uint8_t)(0x80u | ((slots - 1u) & 0x7Fu));
+  }
+  else if (e.type == MW_TYPE_ID_U32)       { kind = MW_RAW_U32; }
   else if (e.type == MW_TYPE_ID_U8)   { kind = MW_RAW_U8; }
   else if (e.type == MW_TYPE_ID_FLOAT){ kind = MW_RAW_F32; }
   else if (e.type == MW_TYPE_ID_BOOL) { kind = MW_RAW_BOOL; }
@@ -624,10 +758,22 @@ static MwExp coerce_to_tagged(MwCompileCtx *ctx, MwExp e) {
 }
 
 static MwExp coerce_to_type(MwCompileCtx *ctx, MwExp e, MwTypeId target) {
-  if (target == MW_TYPE_ID_ANY || target == MW_TYPE_ID_NUM || (target & MW_TYPE_FLAG_NULLABLE) != 0u) {
+  if (target == MW_TYPE_ID_ANY) {
     return coerce_to_tagged(ctx, e);
   }
   if (e.type == target) {
+    return e;
+  }
+  if (mw_type_is_struct(target)) {
+    uint8_t slots = type_slots(ctx, target);
+    if ((e.reg & MW_REG_REF_BIT) != 0u) {
+      uint8_t dst = alloc_raw_regs(ctx, slots);
+      uint8_t kind = (uint8_t)(0x80u | ((slots - 1u) & 0x7Fu));
+      emit_word(ctx, mw_enc_abc(MW_OP_GUARD_NUM, dst, e.reg, kind));
+      free_exp(ctx, e);
+      MwExp out = { dst, slots, true, target };
+      return out;
+    }
     return e;
   }
   if (mw_type_is_raw_scalar(target)) {
@@ -655,7 +801,10 @@ static MwExp coerce_to_type(MwCompileCtx *ctx, MwExp e, MwTypeId target) {
     MwExp out = { dst, 1u, true, target };
     return out;
   }
-  return coerce_to_tagged(ctx, e);
+  MwExp tagged = coerce_to_tagged(ctx, e);
+  emit_ref_type_guard(ctx, tagged.reg, target);
+  tagged.type = target;
+  return tagged;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1236,6 +1385,50 @@ static MwValue finish_fn_state(MwCompileCtx *ctx, MwFnState *f, bool emit_this_r
                    ctx->consts + f->const_base, const_cnt, f->arity, f->upval_count,
                    f->max_raw, max_regs, &fn_val)) {
       ctx->lex.has_oom = true;
+    } else {
+#if MW_OPT_DEBUG_NAMES
+      /* Attach compact debug_name and RLE debug_lines [(u16 count, u16 line)...] */
+      MwValue dname = MW_VAL_NULL;
+      if (f->method_name_len > 0u) {
+        (void)mw_make_string(ctx->vm, (const uint8_t *)(ctx->lex.source + f->method_name_off),
+                             f->method_name_len, &dname);
+      } else if (f->parent == NULL) {
+        (void)mw_make_cstring(ctx->vm, "(script)", &dname);
+      } else {
+        (void)mw_make_cstring(ctx->vm, "(fn)", &dname);
+      }
+      ((MwObjFn *)mw_as_ram_ptr(ctx->vm, fn_val))->debug_name = dname;
+
+      if (code_len > 0u) {
+        const uint16_t *lns = ctx->code_lines + f->code_base;
+        uint32_t runs = 1u;
+        for (uint32_t i = 1u; i < code_len; i++) {
+          if (lns[i] != lns[i - 1u]) { runs++; }
+        }
+        uint32_t rle_bytes = runs * 4u;
+        uint32_t loff = mw_alloc_raw(ctx->vm, (uint32_t)sizeof(MwObjRawBytes) + rle_bytes);
+        if (loff != 0u) {
+          MwObjRawBytes *lrb = (MwObjRawBytes *)(ctx->vm->heap_base + loff);
+          lrb->hdr.word = mw_hdr_make(MW_OBJ_RAW_BYTES, MW_RAW_FLAG_BYTES, rle_bytes);
+          uint8_t *dst = mw_raw_data(lrb);
+          uint32_t w = 0u;
+          uint32_t i = 0u;
+          while (i < code_len) {
+            uint16_t cur_ln = lns[i];
+            uint32_t cnt = 1u;
+            while (i + cnt < code_len && lns[i + cnt] == cur_ln && cnt < 65535u) {
+              cnt++;
+            }
+            dst[w++] = (uint8_t)(cnt & 0xFFu);
+            dst[w++] = (uint8_t)((cnt >> 8u) & 0xFFu);
+            dst[w++] = (uint8_t)(cur_ln & 0xFFu);
+            dst[w++] = (uint8_t)((cur_ln >> 8u) & 0xFFu);
+            i += cnt;
+          }
+          ((MwObjFn *)mw_as_ram_ptr(ctx->vm, fn_val))->debug_lines = mw_ram_val(loff);
+        }
+      }
+#endif
     }
   }
   ctx->code_count = f->code_base;
@@ -1968,6 +2161,45 @@ static MwExp compile_primary(MwCompileCtx *ctx, bool can_assign) {
     /* 4. Built-in core classes (`System`, `Fn`, `Num`, `Object`, etc.) */
     uint16_t core_cid = 0u;
     if (lookup_core_class_id(ctx, &t, &core_cid)) {
+#if MW_OPT_TYPED_LISTS
+      /* Generic TypedList constructor: `List<Int>.new()` / `List<Float>.new()` / `List<U8>.new()` / `List<U32>.new()` */
+      if (core_cid == MW_CLS_LIST && ctx->lex.current.type == MW_TOK_LT) {
+        mw_lexer_advance(&ctx->lex);
+        MwTypeId elem_t = parse_type_expr(ctx);
+        if (ctx->lex.current.type == MW_TOK_GTGT) {
+          ctx->lex.current.type = MW_TOK_GT;
+        } else {
+          consume_tok(ctx, MW_TOK_GT, "Expect '>' after List element type.");
+        }
+        uint8_t eshift = 2u;
+        uint8_t ekind = MW_RAW_I32;
+        MwTypeId ltype = MW_TYPE_ID_LIST_I32;
+        if (elem_t == MW_TYPE_ID_U8) {
+          eshift = 0u; ekind = MW_RAW_U8; ltype = MW_TYPE_ID_LIST_U8;
+        } else if (elem_t == MW_TYPE_ID_U32) {
+          eshift = 2u; ekind = MW_RAW_U32; ltype = MW_TYPE_ID_LIST_U32;
+        } else if (elem_t == MW_TYPE_ID_FLOAT) {
+          eshift = 2u; ekind = MW_RAW_F32; ltype = MW_TYPE_ID_LIST_F32;
+        }
+        consume_tok(ctx, MW_TOK_DOT, "Expect '.new()' after generic List<T>.");
+        MwToken cmt = ctx->lex.current;
+        consume_tok(ctx, MW_TOK_NAME, "Expect 'new' after 'List<T>.'.");
+        consume_tok(ctx, MW_TOK_LEFT_PAREN, "Expect '(' after 'List<T>.new'.");
+        uint16_t init_cap = 0u;
+        if (ctx->lex.current.type == MW_TOK_INT) {
+          int64_t cap_v = ctx->lex.current.ival;
+          if (cap_v > 0 && cap_v <= 65535) { init_cap = (uint16_t)cap_v; }
+          mw_lexer_advance(&ctx->lex);
+        }
+        consume_tok(ctx, MW_TOK_RIGHT_PAREN, "Expect ')' after 'List<T>.new('.");
+        MW_UNUSED(cmt);
+        uint8_t r = alloc_ref_reg(ctx);
+        emit_word(ctx, mw_enc_abc(MW_OP_META_DEF, r, eshift, 2u));
+        emit_word(ctx, ((uint32_t)ekind << 16u) | (uint32_t)init_cap);
+        MwExp e = { r, 1u, true, ltype };
+        return e;
+      }
+#endif
       MwValue cls = mw_arr_vals((MwObjArray *)mw_as_ram_ptr(ctx->vm, ctx->vm->class_table))[core_cid];
       uint8_t r = alloc_ref_reg(ctx);
       uint16_t k = add_const(ctx, cls);
@@ -2099,7 +2331,7 @@ static MwExp compile_expr_from(MwCompileCtx *ctx, MwExp lhs, int min_prec) {
       check_ident_len(ctx, &mtok, "Method name cannot be longer than 64 characters.");
       const char *mname = ctx->lex.source + mtok.start;
 
-      /* Zero-instruction struct field read/write! */
+      /* Zero-instruction struct field read/write, plus companion struct method dispatch! */
       if (mw_type_is_struct(lhs.type)) {
         MwStructInfo *si = &ctx->structs[lhs.type - MW_TYPE_ID_STRUCT_BASE];
         bool found = false;
@@ -2120,8 +2352,48 @@ static MwExp compile_expr_from(MwCompileCtx *ctx, MwExp lhs, int min_prec) {
             break;
           }
         }
+        if (!found && si->has_companion) {
+          /* Dispatch struct method via hidden companion class: Companion.m(boxed_this, args...) */
+          uint8_t call_base = alloc_ref_reg(ctx);
+          uint8_t cb_idx = (uint8_t)(call_base & 0x7Fu);
+          emit_word(ctx, mw_enc_ad(MW_OP_GET_MODULE, call_base, si->cls_var_idx));
+          MwExp boxed_self = coerce_to_tagged(ctx, lhs);
+          uint8_t self_slot = (uint8_t)(MW_REG_REF_BIT | (uint8_t)(cb_idx + 1u));
+          if (boxed_self.reg != self_slot) {
+            emit_word(ctx, mw_enc_abc(MW_OP_MOV, self_slot, boxed_self.reg, 0u));
+          }
+          ctx->fn->next_ref = (uint8_t)(cb_idx + 2u);
+          if (ctx->fn->next_ref > ctx->fn->max_ref) { ctx->fn->max_ref = ctx->fn->next_ref; }
+          uint8_t argc = 0u;
+          uint8_t kind = 0u;
+          parse_call_args_and_block(ctx, (uint8_t)(cb_idx + 1u), false, &kind, &argc);
+          uint8_t total_argc = (uint8_t)(argc + 1u);
+          uint16_t sym = intern_method_sig(ctx, mname, mtok.length, 1u, total_argc);
+          MwTypeId rtype = MW_TYPE_ID_ANY;
+          for (uint32_t mi = 0u; mi < si->method_count; mi++) {
+            if (si->methods[mi].sym == sym) {
+              rtype = si->methods[mi].ret_type;
+              found = true;
+              break;
+            }
+          }
+          if (found) {
+            if (total_argc == 1u) {
+              emit_word(ctx, mw_enc_ad(MW_OP_CALL_1, call_base, sym));
+            } else {
+              emit_word(ctx, mw_enc_ad(MW_OP_CALL_N, call_base, sym));
+              emit_word(ctx, (uint32_t)total_argc);
+            }
+            ctx->fn->next_ref = (uint8_t)(cb_idx + 1u);
+            MwExp res = { call_base, 1u, true, MW_TYPE_ID_ANY };
+            if (rtype != MW_TYPE_ID_ANY && rtype != MW_TYPE_ID_VOID) {
+              res = coerce_to_type(ctx, res, rtype);
+            }
+            lhs = res;
+          }
+        }
         if (!found) {
-          comp_error(ctx, "Unknown struct field.");
+          comp_error(ctx, "Unknown struct field or method.");
         }
         continue;
       }
@@ -2169,6 +2441,31 @@ static MwExp compile_expr_from(MwCompileCtx *ctx, MwExp lhs, int min_prec) {
         mw_lexer_advance(&ctx->lex);
         continue;
       }
+#if MW_OPT_TYPED_LISTS
+      /* Zero-boxing fast path for homogeneous TypedList `List<Int/U32/U8/Float>`! */
+      if (mw_type_is_typed_list(lhs.type)) {
+        MwTypeId elem_t = mw_type_typed_list_elem(lhs.type);
+        MwExp idx_raw = coerce_to_type(ctx, compile_expr(ctx, MW_PREC_LOWEST), MW_TYPE_ID_INT);
+        ignore_newlines(ctx);
+        consume_tok(ctx, MW_TOK_RIGHT_BRACKET, "Expect ']' after typed list subscript.");
+        if (can_assign && match_tok(ctx, MW_TOK_EQ)) {
+          ignore_newlines(ctx);
+          MwExp val_raw = coerce_to_type(ctx, compile_expr(ctx, MW_PREC_LOWEST), elem_t);
+          emit_word(ctx, mw_enc_abc(MW_OP_TYPED_ARRAY_SET, lhs.reg, idx_raw.reg, val_raw.reg));
+          free_exp(ctx, idx_raw);
+          free_exp(ctx, lhs);
+          lhs = val_raw;
+        } else {
+          uint8_t dst_raw = alloc_raw_regs(ctx, 1u);
+          emit_word(ctx, mw_enc_abc(MW_OP_TYPED_ARRAY_GET, dst_raw, lhs.reg, idx_raw.reg));
+          free_exp(ctx, idx_raw);
+          free_exp(ctx, lhs);
+          MwExp res = { dst_raw, 1u, true, elem_t };
+          lhs = res;
+        }
+        continue;
+      }
+#endif
       lhs = coerce_to_tagged(ctx, lhs);
       /* Parse first index; peek `,` to fast-path single-index List/Map vs multi-index call! */
       MwExp idx0 = coerce_to_tagged(ctx, compile_expr(ctx, MW_PREC_LOWEST));
@@ -2362,6 +2659,27 @@ static MwExp compile_expr_from(MwCompileCtx *ctx, MwExp lhs, int min_prec) {
         }
       }
     }
+
+#if MW_OPT_COMPILER_PEEP
+    /* Immediate bit shift `x << k` / `x >> k` -> single BIT_SHIFT_IMM (ARM/Xtensa/RV32 fast path!) */
+    if ((op == MW_TOK_LTLT || op == MW_TOK_GTGT) &&
+        (lhs.type == MW_TYPE_ID_INT || lhs.type == MW_TYPE_ID_U32 || lhs.type == MW_TYPE_ID_U8) &&
+        ctx->lex.current.type == MW_TOK_INT &&
+        infix_prec(ctx->lex.next.type) <= prec) {
+      int64_t sh = ctx->lex.current.ival;
+      if (sh >= 0 && sh <= 31) {
+        mw_lexer_advance(&ctx->lex);
+        free_exp(ctx, lhs);
+        uint8_t dst = alloc_raw_regs(ctx, 1u);
+        uint8_t mode = (op == MW_TOK_LTLT) ? 0u : 1u;
+        uint8_t c_enc = (uint8_t)(((uint32_t)mode << 5u) | ((uint32_t)sh & 31u));
+        emit_word(ctx, mw_enc_abc(MW_OP_BIT_SHIFT_IMM, dst, lhs.reg, c_enc));
+        MwExp out = { dst, 1u, true, lhs.type };
+        lhs = out;
+        continue;
+      }
+    }
+#endif
 
     MwExp rhs = compile_expr(ctx, prec + 1);
 
@@ -3103,7 +3421,13 @@ static void compile_import(MwCompileCtx *ctx) {
   free_exp(ctx, me);
 }
 
+static void add_param_local(MwCompileCtx *ctx, const MwToken *pt, MwTypeId ptype);
+
 static void compile_struct_def(MwCompileCtx *ctx) {
+#if !MW_OPT_STRUCTS
+  comp_error(ctx, "Value structs are disabled (MW_OPT_STRUCTS=0).");
+  return;
+#endif
   mw_lexer_advance(&ctx->lex); /* consume contextual 'struct' */
   MwToken name_tok = ctx->lex.current;
   consume_tok(ctx, MW_TOK_NAME, "Expect struct name.");
@@ -3115,35 +3439,172 @@ static void compile_struct_def(MwCompileCtx *ctx) {
     comp_error(ctx, "Too many struct types.");
     return;
   }
-  MwStructInfo *si = &ctx->structs[ctx->struct_count++];
+  uint32_t sidx = ctx->struct_count++;
+  MwStructInfo *si = &ctx->structs[sidx];
   memset(si, 0, sizeof(*si));
   si->name_off = name_tok.start;
   si->name_len = (uint16_t)name_tok.length;
+  MwTypeId self_type = (MwTypeId)(MW_TYPE_ID_STRUCT_BASE + sidx);
+  uint8_t cls_reg = MW_REG_REF_BIT;
 
   while (ctx->lex.current.type != MW_TOK_RIGHT_BRACE &&
          ctx->lex.current.type != MW_TOK_EOF && !ctx->lex.has_error) {
-    consume_tok(ctx, MW_TOK_VAR, "Expect 'var' field declaration in struct.");
-    MwToken ftok = ctx->lex.current;
-    if (ftok.type == MW_TOK_NAME || ftok.type == MW_TOK_FIELD) {
+    if (match_tok(ctx, MW_TOK_VAR)) {
+      MwToken ftok = ctx->lex.current;
+      if (ftok.type == MW_TOK_NAME || ftok.type == MW_TOK_FIELD) {
+        mw_lexer_advance(&ctx->lex);
+      } else {
+        comp_error(ctx, "Expect field name in struct.");
+        break;
+      }
+      consume_tok(ctx, MW_TOK_COLON, "Expect ': Type' on struct field.");
+      MwTypeId ftype = parse_type_expr(ctx);
+      if (si->field_count >= MW_MAX_STRUCT_FIELDS) {
+        comp_error(ctx, "Too many fields in struct.");
+        break;
+      }
+      MwStructFieldInfo *fi = &si->fields[si->field_count++];
+      fi->name_off = ftok.start;
+      fi->name_len = (uint16_t)ftok.length;
+      fi->type = ftype;
+      fi->slot_off = si->total_slots;
+      si->total_slots = (uint8_t)(si->total_slots + type_slots(ctx, ftype));
+      ignore_newlines(ctx);
+    } else if (ctx->lex.current.type == MW_TOK_NAME) {
+      /* Value struct method: compiled as static method on a hidden companion class! */
+      if (!si->has_companion) {
+        MwValue sname = MW_VAL_NULL;
+        if (!mw_make_string(ctx->vm, (const uint8_t *)(ctx->lex.source + name_tok.start),
+                            name_tok.length, &sname)) {
+          ctx->lex.has_oom = true;
+        }
+        uint16_t nk = add_const(ctx, sname);
+        cls_reg = alloc_ref_reg(ctx);
+        emit_word(ctx, mw_enc_abc(MW_OP_META_DEF, cls_reg, 0xFFu, 0u));
+        emit_word(ctx, (uint32_t)nk);
+        MwModVarInfo *mv = add_mod_var(ctx, name_tok.start, (uint16_t)name_tok.length,
+                                       MW_TYPE_ID_ANY, true, name_tok.line);
+        if (mv != NULL) {
+          emit_word(ctx, mw_enc_ad(MW_OP_SET_MODULE, cls_reg, mv->var_idx));
+          si->cls_var_idx = mv->var_idx;
+          si->has_companion = 1u;
+        }
+      }
+      MwToken mtok = ctx->lex.current;
       mw_lexer_advance(&ctx->lex);
+      MwFnState mfn;
+      memset(&mfn, 0, sizeof(mfn));
+      mfn.parent = ctx->fn;
+      mfn.local_base = ctx->local_count;
+      mfn.code_base = ctx->code_count;
+      mfn.const_base = ctx->const_count;
+      mfn.upval_base = ctx->upval_count;
+      mfn.scope_depth = 1;
+      mfn.flags = MW_FN_DYNAMIC;
+      mfn.loop_start_pc = -1;
+      mfn.break_head = -1;
+      mfn.continue_head = -1;
+      mfn.class_idx = -1;
+      mfn.fn_depth = (uint8_t)(ctx->fn->fn_depth + 1u);
+      mfn.method_name_off = mtok.start;
+      mfn.method_name_len = (uint16_t)mtok.length;
+      ctx->fn = &mfn;
+
+      /* ref_0 = companion class receiver; param 0 (ref_1) = boxed struct -> unboxed raw slots */
+      (void)alloc_ref_reg(ctx);
+      uint8_t self_preg = alloc_ref_reg(ctx);
+      mfn.arity = 1u;
+      uint8_t self_raw = alloc_raw_regs(ctx, si->total_slots);
+      uint8_t skind = (uint8_t)(0x80u | ((si->total_slots - 1u) & 0x7Fu));
+      emit_word(ctx, mw_enc_abc(MW_OP_GUARD_NUM, self_raw, self_preg, skind));
+
+      /* Expose each struct field as a direct zero-cost local inside the struct method! */
+      for (uint32_t fi = 0u; fi < si->field_count; fi++) {
+        if (ctx->local_count < MW_MAX_LOCALS) {
+          MwCompLocal *fl = &ctx->locals[ctx->local_count++];
+          fl->name_off = si->fields[fi].name_off;
+          fl->name_len = si->fields[fi].name_len;
+          fl->type = si->fields[fi].type;
+          fl->reg = (uint8_t)(self_raw + si->fields[fi].slot_off);
+          fl->slots = 1u;
+          fl->depth = 1;
+          fl->flags = 0u;
+        }
+      }
+
+      uint8_t mkind = 0u;
+      if (match_tok(ctx, MW_TOK_LEFT_PAREN)) {
+        mkind = 1u;
+        ignore_newlines(ctx);
+        if (ctx->lex.current.type != MW_TOK_RIGHT_PAREN) {
+          do {
+            ignore_newlines(ctx);
+            MwToken pt = ctx->lex.current;
+            consume_tok(ctx, MW_TOK_NAME, "Expect parameter name.");
+            MwTypeId ptype = MW_TYPE_ID_ANY;
+            if (match_tok(ctx, MW_TOK_COLON)) { ptype = parse_type_expr(ctx); }
+            add_param_local(ctx, &pt, ptype);
+            ignore_newlines(ctx);
+          } while (match_tok(ctx, MW_TOK_COMMA));
+        }
+        consume_tok(ctx, MW_TOK_RIGHT_PAREN, "Expect ')' after struct method parameters.");
+      }
+      if (match_tok(ctx, MW_TOK_ARROW)) {
+        mfn.ret_type = parse_type_expr(ctx);
+      }
+      uint16_t sym = intern_method_sig(ctx, ctx->lex.source + mtok.start, mtok.length, 1u, mfn.arity);
+      if (si->method_count < MW_MAX_STRUCT_METHODS) {
+        MwStructMethodInfo *smi = &si->methods[si->method_count++];
+        smi->name_off = mtok.start;
+        smi->name_len = (uint16_t)mtok.length;
+        smi->sym = sym;
+        smi->ret_type = mfn.ret_type;
+        smi->arity = (uint8_t)(mfn.arity - 1u);
+        smi->kind = mkind;
+      }
+      consume_tok(ctx, MW_TOK_LEFT_BRACE, "Expect '{' before struct method body.");
+      if (!match_tok(ctx, MW_TOK_RIGHT_BRACE)) {
+        if (match_tok(ctx, MW_TOK_LINE)) {
+          ignore_newlines(ctx);
+          while (ctx->lex.current.type != MW_TOK_RIGHT_BRACE &&
+                 ctx->lex.current.type != MW_TOK_EOF && !ctx->lex.has_error) {
+            compile_definition(ctx);
+            if (!ctx->lex.has_error && ctx->lex.current.type != MW_TOK_RIGHT_BRACE) {
+              consume_line(ctx, "Expect newline after statement.");
+            }
+          }
+        } else if (ctx->lex.current.type == MW_TOK_RETURN ||
+                   ctx->lex.current.type == MW_TOK_IF ||
+                   ctx->lex.current.type == MW_TOK_WHILE ||
+                   ctx->lex.current.type == MW_TOK_FOR ||
+                   ctx->lex.current.type == MW_TOK_VAR) {
+          compile_definition(ctx);
+        } else {
+          MwExp body = compile_expr(ctx, MW_PREC_LOWEST);
+          if (mfn.ret_type != MW_TYPE_ID_ANY && mfn.ret_type != MW_TYPE_ID_VOID) {
+            body = coerce_to_type(ctx, body, mfn.ret_type);
+          }
+          body = coerce_to_tagged(ctx, body);
+          emit_word(ctx, mw_enc_abc(MW_OP_RETURN, body.reg, 0u, 0u));
+          free_exp(ctx, body);
+        }
+        consume_tok(ctx, MW_TOK_RIGHT_BRACE, "Expect '}' after struct method body.");
+      }
+      MwValue mfn_val = finish_fn_state(ctx, &mfn, false);
+      uint16_t fk = add_const_raw(ctx, mfn_val);
+      emit_word(ctx, mw_enc_abc(MW_OP_META_DEF, cls_reg, 1u, 1u));
+      emit_word(ctx, ((uint32_t)fk << 16u) | (uint32_t)sym);
+      ignore_newlines(ctx);
     } else {
-      comp_error(ctx, "Expect field name in struct.");
+      comp_error(ctx, "Expect 'var' field or method declaration in struct.");
       break;
     }
-    consume_tok(ctx, MW_TOK_COLON, "Expect ': Type' on struct field.");
-    MwTypeId ftype = parse_type_expr(ctx);
-    if (si->field_count >= MW_MAX_STRUCT_FIELDS) {
-      comp_error(ctx, "Too many fields in struct.");
-      break;
-    }
-    MwStructFieldInfo *fi = &si->fields[si->field_count++];
-    fi->name_off = ftok.start;
-    fi->name_len = (uint16_t)ftok.length;
-    fi->type = ftype;
-    fi->slot_off = si->total_slots;
-    si->total_slots = (uint8_t)(si->total_slots + type_slots(ctx, ftype));
-    ignore_newlines(ctx);
   }
+  if (si->has_companion) {
+    MwExp ce = { cls_reg, 1u, true, MW_TYPE_ID_ANY };
+    free_exp(ctx, ce);
+  }
+  MW_UNUSED(self_type);
   consume_tok(ctx, MW_TOK_RIGHT_BRACE, "Expect '}' after struct body.");
 }
 
@@ -3159,7 +3620,12 @@ static void add_param_local(MwCompileCtx *ctx, const MwToken *pt, MwTypeId ptype
   }
   uint8_t preg = alloc_ref_reg(ctx);
   ctx->fn->arity++;
-  if (mw_type_is_raw_scalar(ptype)) {
+  if (mw_type_is_struct(ptype)) {
+    uint8_t raw_r = add_local(ctx, pt->start, (uint16_t)pt->length, ptype);
+    uint8_t slots = type_slots(ctx, ptype);
+    uint8_t kind = (uint8_t)(0x80u | ((slots - 1u) & 0x7Fu));
+    emit_word(ctx, mw_enc_abc(MW_OP_GUARD_NUM, raw_r, preg, kind));
+  } else if (mw_type_is_raw_scalar(ptype)) {
     uint8_t raw_r = add_local(ctx, pt->start, (uint16_t)pt->length, ptype);
     uint8_t kind = MW_RAW_I32;
     if (ptype == MW_TYPE_ID_U32)        { kind = MW_RAW_U32; }
@@ -3168,6 +3634,7 @@ static void add_param_local(MwCompileCtx *ctx, const MwToken *pt, MwTypeId ptype
     else if (ptype == MW_TYPE_ID_BOOL)  { kind = MW_RAW_BOOL; }
     emit_word(ctx, mw_enc_abc(MW_OP_GUARD_NUM, raw_r, preg, kind));
   } else {
+    emit_ref_type_guard(ctx, preg, ptype);
     if (ctx->local_count >= MW_MAX_LOCALS) {
       comp_error_at(ctx, pt->line, "Too many local variables.");
       return;
@@ -3534,7 +4001,11 @@ static void compile_class_def(MwCompileCtx *ctx, bool is_foreign_class) {
             MwToken pt = ctx->lex.current;
             consume_tok(ctx, MW_TOK_NAME, "Expect parameter name.");
             MwTypeId ptype = MW_TYPE_ID_ANY;
-            if (match_tok(ctx, MW_TOK_COLON)) { ptype = parse_type_expr(ctx); }
+            if (match_tok(ctx, MW_TOK_COLON)) {
+              ptype = parse_type_expr(ctx);
+            } else if (ctx->lex.is_strict) {
+              comp_error_at(ctx, pt.line, "#!strict requires explicit type annotation on parameter.");
+            }
             add_param_local(ctx, &pt, ptype);
             ignore_newlines(ctx);
           } while (match_tok(ctx, MW_TOK_COMMA));
@@ -3685,14 +4156,42 @@ static void compile_definition(MwCompileCtx *ctx) {
 
     if (has_init) {
       ignore_newlines(ctx);
-      MwExp init = compile_expr(ctx, MW_PREC_LOWEST);
-      if (!has_explicit_type && ctx->lex.is_strict) {
-        if (init.type == MW_TYPE_ID_NULL || init.type == MW_TYPE_ID_ANY) {
-          comp_error(ctx, "#!strict cannot infer concrete type from null/Any.");
-          free_exp(ctx, init);
-          return;
+      MwExp init;
+#if MW_OPT_TYPED_LISTS
+      /* `var xs: List<Int> = []` directly creates a homogeneous TypedList! */
+      if (mw_type_is_typed_list(decl_type) &&
+          ctx->lex.current.type == MW_TOK_LEFT_BRACKET &&
+          ctx->lex.next.type == MW_TOK_RIGHT_BRACKET) {
+        mw_lexer_advance(&ctx->lex);
+        mw_lexer_advance(&ctx->lex);
+        uint8_t eshift = (decl_type == MW_TYPE_ID_LIST_U8) ? 0u : 2u;
+        uint8_t ekind = MW_RAW_I32;
+        if (decl_type == MW_TYPE_ID_LIST_U8)       { ekind = MW_RAW_U8; }
+        else if (decl_type == MW_TYPE_ID_LIST_U32) { ekind = MW_RAW_U32; }
+        else if (decl_type == MW_TYPE_ID_LIST_F32) { ekind = MW_RAW_F32; }
+        uint8_t lr = alloc_ref_reg(ctx);
+        emit_word(ctx, mw_enc_abc(MW_OP_META_DEF, lr, eshift, 2u));
+        emit_word(ctx, ((uint32_t)ekind << 16u));
+        init.reg = lr;
+        init.slots = 1u;
+        init.is_temp = true;
+        init.type = decl_type;
+      } else
+#endif
+      {
+        init = compile_expr(ctx, MW_PREC_LOWEST);
+      }
+      if (!has_explicit_type) {
+        if (ctx->lex.is_strict) {
+          if (init.type == MW_TYPE_ID_NULL || init.type == MW_TYPE_ID_ANY) {
+            comp_error(ctx, "#!strict cannot infer concrete type from null/Any.");
+            free_exp(ctx, init);
+            return;
+          }
+          decl_type = init.type;
+        } else if (mw_type_is_struct(init.type) || mw_type_is_typed_list(init.type)) {
+          decl_type = init.type;
         }
-        decl_type = init.type;
       }
       init = coerce_to_type(ctx, init, decl_type);
       bool use_mod = (ctx->fn->parent == NULL && ctx->fn->scope_depth == 0 &&
@@ -3856,6 +4355,18 @@ MwResult mw_interpret(MwVM *vm, const char *module, const char *source, size_t l
   MwResult cr = mw_compile_source(vm, module, source, length, &fn);
   if (cr != MW_RESULT_OK) {
     return cr;
+  }
+  /* Register compiled module in vm->modules so mw_has_module / mw_get_variable / Meta find it */
+  if (mw_is_ram_obj(fn) && mw_is_ram_obj(vm->modules)) {
+    MwRootScope rs = mw_roots_enter(vm);
+    MwRoot rfn = mw_root_push(&rs, fn);
+    MwValue mod_v = ((const MwObjFn *)mw_as_obj(vm, fn))->module;
+    if (mw_is_ram_obj(mod_v)) {
+      MwValue mname = ((const MwObjModule *)mw_as_obj(vm, mod_v))->name;
+      (void)mw_map_set(vm, vm->modules, mname, mod_v);
+    }
+    fn = mw_root_get(&rs, rfn);
+    mw_roots_leave(&rs);
   }
   return mw_vm_exec_fn(vm, fn, NULL);
 }

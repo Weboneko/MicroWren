@@ -59,6 +59,7 @@ static void test_utf8_and_o1_stack_find(void) {
   MW_CHECK_EQ_I32(mw_bytes_find((const uint8_t *)"aaaaab", 6u, (const uint8_t *)"aab", 3u, 0u), 3);
 }
 
+#if MW_OPT_BYTEBUFFER
 static void test_bytebuffer_endian_slice_and_dma_detach(void) {
   uint8_t arena[32768];
   MwVM *vm = mw_vm_init_static(arena, sizeof(arena), NULL);
@@ -119,6 +120,7 @@ static void test_bytebuffer_endian_slice_and_dma_detach(void) {
   MW_CHECK(mw_heap_verify(vm));
   mw_vm_free(vm);
 }
+#endif /* MW_OPT_BYTEBUFFER */
 
 static void test_well512_and_multi_vm_isolation(void) {
   MwWell512 r1, r2;
@@ -156,6 +158,13 @@ static void test_well512_and_multi_vm_isolation(void) {
   MW_CHECK(strcmp(mw_get_slot_bytes(vm2, 0, &l2), "vm_two_isolated") == 0 && l2 == 15u);
   MW_CHECK_EQ_I32(mw_get_slot_int(vm2, 1), -123456);
 
+  /* Verify 0..3-byte inline strings work cleanly in mw_get_slot_bytes() */
+  MW_CHECK(mw_set_slot_string(vm1, 2, "a"));
+  MW_CHECK(mw_set_slot_string(vm1, 3, "xyz"));
+  size_t la = 99u, lxyz = 99u;
+  MW_CHECK(strcmp(mw_get_slot_bytes(vm1, 2, &la), "a") == 0 && la == 1u);
+  MW_CHECK(strcmp(mw_get_slot_bytes(vm1, 3, &lxyz), "xyz") == 0 && lxyz == 3u);
+
   MW_CHECK(mw_heap_verify(vm1) && mw_heap_verify(vm2));
   mw_vm_free(vm1);
   mw_vm_free(vm2);
@@ -166,7 +175,9 @@ int main(void) {
          MW_VALUE_BITS, MW_OPT_FLOAT64, MW_STRESS_GC);
   MW_RUN_TEST(test_freestanding_fmt_and_parse);
   MW_RUN_TEST(test_utf8_and_o1_stack_find);
+#if MW_OPT_BYTEBUFFER
   MW_RUN_TEST(test_bytebuffer_endian_slice_and_dma_detach);
+#endif
   MW_RUN_TEST(test_well512_and_multi_vm_isolation);
   printf("test_core_api: %d checks, %d failures\n", mw_test_checks_, mw_test_failures_);
   return mw_test_failures_ == 0 ? 0 : 1;

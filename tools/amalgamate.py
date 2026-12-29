@@ -66,9 +66,10 @@ SOURCE_ORDER = [
 INC_RE = re.compile(r'^\s*#include\s+"([^"]+)"\s*$')
 
 
-def strip_internal_includes(text: str, inline_ops: bool = False) -> str:
+def strip_internal_includes(text: str, inline_ops: bool = False, inline_core_rom: bool = False) -> str:
     out = []
     ops_text = (ROOT / "src/vm/mw_vm_ops.inc").read_text(encoding="utf-8") if inline_ops else ""
+    rom_text = (ROOT / "src/core/mw_core_rom.inc").read_text(encoding="utf-8") if inline_core_rom else ""
     for line in text.splitlines():
         m = INC_RE.match(line)
         if m:
@@ -77,6 +78,11 @@ def strip_internal_includes(text: str, inline_ops: bool = False) -> str:
                 out.append("/* --- begin inline src/vm/mw_vm_ops.inc --- */")
                 out.append(ops_text)
                 out.append("/* --- end inline src/vm/mw_vm_ops.inc --- */")
+                continue
+            if inc == "core/mw_core_rom.inc":
+                out.append("/* --- begin inline src/core/mw_core_rom.inc --- */")
+                out.append(rom_text)
+                out.append("/* --- end inline src/core/mw_core_rom.inc --- */")
                 continue
             if inc in INTERNAL_INCLUDES:
                 continue
@@ -137,7 +143,9 @@ def build_source():
     for rel in SOURCE_ORDER:
         txt = (ROOT / rel).read_text(encoding="utf-8")
         parts.append(f"/* ==================== {rel} ==================== */")
-        parts.append(strip_internal_includes(txt, inline_ops=(rel == "src/vm/mw_vm.c")))
+        parts.append(strip_internal_includes(
+            txt, inline_ops=(rel == "src/vm/mw_vm.c"),
+            inline_core_rom=(rel == "src/core/mw_core.c")))
 
     (DIST / "mwren.c").write_text("\n".join(parts), encoding="utf-8")
 
